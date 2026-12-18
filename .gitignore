@@ -1,0 +1,17 @@
+# Asset export workspace. Version only the desktop project and documentation.
+/*
+!/.gitignore
+!/README.md
+!/MakerDesktop/
+MakerDesktop/*
+!MakerDesktop/.gitignore
+!MakerDesktop/Cargo.toml
+!MakerDesktop/Cargo.lock
+!MakerDesktop/README.md
+!MakerDesktop/build.rs
+!MakerDesktop/src/
+!MakerDesktop/*.py
+!MakerDesktop/*.cjs
+!MakerDesktop/rules.txt
+!MakerDesktop/starter.json
+!MakerDesktop/example.json

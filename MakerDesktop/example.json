@@ -1,0 +1,16 @@
+{
+  "title":"山口的信号",
+  "maps":[{"name":"中继站","rows":["#####","Sa.bE","#####"]}],
+  "quest":{
+    "actors":[{"id":"guide","name":"领航员"}],
+    "goals":[{"id":"clear","name":"通过试炼","when":[{"key":"wins","op":"ge","n":1}]}],
+    "endings":[
+      {"id":"together","name":"携手","when":[{"key":"friend:guide","op":"eq","n":1}]},
+      {"id":"alone","name":"独行","when":[]}
+    ]
+  },
+  "legend":{
+    "a":{"id":"normal","pages":[{"name":"领航员","text":"一起穿过山口吗？","options":[{"label":"同行","type":"交友","actor":"guide"},{"label":"自己探路"}]}]},
+    "b":{"id":"normal","pages":[{"name":"试炼","text":"穿过守卫的封锁。","options":[{"label":"迎战","enemy":{"hp":3,"attack":1,"xp":10}},{"label":"离开"}]}]}
+  }
+}
