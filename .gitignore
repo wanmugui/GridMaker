@@ -2,6 +2,9 @@
 /*
 !/.gitignore
 !/README.md
+!/pack.py
+!/test_pack.py
+!/test_endings.py
 !/MakerDesktop/
 MakerDesktop/*
 !MakerDesktop/.gitignore

@@ -2,6 +2,12 @@
 
 Rust 和 egui 编写的走格子地图编辑器，配套命令行场景编译、校验与回放工具。Windows 桌面环境已验证。
 
+## 发布独立游戏
+
+制作端需要 Python 3.10+（含 Tk，Windows 使用 `python`，Linux 使用 `python3`）。从下方步骤构建后，将 `MakerDesktop/target/release/GridMaker.exe` 复制到仓库根目录，与 `pack.py` 放在一起。运行这份编辑器，打开工程，点击「打包游戏」，选择输出目录。请为每次发布选择空目录。
+
+玩家将 ZIP **完整解压到独立目录**，运行其中的游戏程序，不需要 Python 或编辑器。程序根据同目录的 `Game.json` 进入游戏模式，请勿将它放在编辑器旁。F5 重开，F6 快存，F7 读档，F8 回溯。发布包与制作端平台相同，不会跨平台转换 EXE。公开源码的基础模式不包含本地私有图集、音乐或剧情。请仅发布有权分发的素材。
+
 ## 启动
 
 安装 Rust stable 和 Visual Studio C++ 构建工具后，在仓库根目录运行以下 PowerShell 命令。

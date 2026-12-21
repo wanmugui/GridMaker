@@ -23,6 +23,7 @@ const BG: Color32 = Color32::from_rgb(15, 21, 29);
 const PANEL: Color32 = Color32::from_rgb(25, 33, 44);
 include!("core.rs");
 mod scenes;
+mod standalone;
 fn save_file(d: &V, path: &Path) -> Result<(), String> {
     validate(d)?;
     write_json(d, path)
@@ -78,7 +79,14 @@ fn muted(ui: &mut Ui, s: impl Into<String>) {
 fn setup(ctx: &Context) {
     ctx.set_theme(Theme::Dark);
     let mut fonts = FontDefinitions::default();
-    if let Ok(bytes) = fs::read(r"C:\Windows\Fonts\msyh.ttc") {
+    if let Some(bytes) = [
+        r"C:\Windows\Fonts\msyh.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/System/Library/Fonts/PingFang.ttc",
+    ]
+    .iter()
+    .find_map(|p| fs::read(p).ok())
+    {
         fonts
             .font_data
             .insert("cn".into(), FontData::from_owned(bytes).into());
@@ -112,6 +120,8 @@ enum Tool {
     Bg,
 }
 struct Maker {
+    game: bool,
+    slot: Result<PathBuf, String>,
     audio: audio::Audio,
     avatar_open: bool,
     avatar_q: String,
@@ -149,7 +159,7 @@ struct Maker {
     drag: bool,
 }
 impl Maker {
-    fn new(cc: &eframe::CreationContext) -> Self {
+    fn new(cc: &eframe::CreationContext, game: Option<PathBuf>) -> Result<Self, String> {
         setup(&cc.egui_ctx);
         let lib: V =
             serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/library.json"))).unwrap();
@@ -163,6 +173,8 @@ impl Maker {
         let d = lib["maps"][0].clone();
         let art = art::Art::new(&lib, root.clone());
         let mut s = Self {
+            game: game.is_some(),
+            slot: Ok(root.join("GridMaker.quick.json")),
             audio: audio::Audio::new(&root),
             avatar_open: std::env::args().any(|a| a == "--avatar"),
             avatar_q: String::new(),
@@ -205,6 +217,23 @@ impl Maker {
             size: None,
             drag: false,
         };
+        if let Some(path) = game {
+            let data = fs::read_to_string(path).map_err(|e| e.to_string())?;
+            let spec: V = serde_json::from_str(data.trim_start_matches('\u{feff}'))
+                .map_err(|e| e.to_string())?;
+            let d = if spec["maps"].is_array() {
+                scenes::build(&s.lib, &spec)?
+            } else {
+                spec
+            };
+            validate(&d)?;
+            s.replace(d, None);
+            s.avatar_open = false;
+            s.guide.open = false;
+            s.slot = standalone::slot(&s.d);
+            s.run = Some(Play::new(&s.d)?);
+            return Ok(s);
+        }
         if let Some(arg) = std::env::args_os().nth(1) {
             let p = PathBuf::from(arg);
             if p.is_file() && p.extension().is_some_and(|x| x == "json") {
@@ -261,7 +290,7 @@ impl Maker {
                 p.step(p.pos + 1, 0., &s.lib);
             }
         }
-        s
+        Ok(s)
     }
     fn replace(&mut self, d: V, file: Option<PathBuf>) {
         self.d = d;
@@ -347,7 +376,7 @@ impl Maker {
         self.audio.stop();
         self.tv.reset();
         self.tv.clear_heights();
-        if self.run.is_some() {
+        if !self.game && self.run.is_some() {
             self.run = None;
             self.note = "返回编辑，试玩进度已重置".into()
         } else {
@@ -358,6 +387,20 @@ impl Maker {
         }
     }
     fn toolbar(&mut self, ui: &mut Ui) {
+        if self.game {
+            ui.horizontal(|ui| {
+                if ui.button("重新开始 F5").clicked() {
+                    self.play()
+                }
+                ui.checkbox(&mut self.tv.light, "冷光质感");
+                if let Some(r) = &self.run {
+                    if r.ended {
+                        ui.colored_label(GOLD, format!("{} · {}　F5 重新开始", r.ending, r.note));
+                    }
+                }
+            });
+            return;
+        }
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new("格间  /  MAKER")
@@ -414,6 +457,10 @@ impl Maker {
                 }
                 if btn(ui, "另存为", false) {
                     self.save(true)
+                }
+                if btn(ui, "打包游戏", false) {
+                    self.note =
+                        standalone::pack(&self.d).unwrap_or_else(|e| format!("打包失败：{e}"));
                 }
                 if btn(ui, "撤销", false) {
                     self.history(false)
@@ -899,15 +946,23 @@ fn resized(src: &V, lib: &V, w: usize, h: usize, new: bool) -> V {
     out
 }
 fn main() -> eframe::Result {
+    let game = std::env::current_exe()
+        .ok()
+        .map(|p| p.with_file_name("Game.json"))
+        .filter(|p| p.is_file());
     eframe::run_native(
-        "格间 Maker   ·   桌面编辑器",
+        if game.is_some() {
+            "格间 · 游戏"
+        } else {
+            "格间 Maker   ·   桌面编辑器"
+        },
         eframe::NativeOptions {
             viewport: ViewportBuilder::default()
                 .with_inner_size([1480., 920.])
                 .with_min_inner_size([1020., 680.]),
             ..Default::default()
         },
-        Box::new(|cc| Ok(Box::new(Maker::new(cc)))),
+        Box::new(move |cc| Ok(Box::new(Maker::new(cc, game)?))),
     )
 }
 impl eframe::App for Maker {
@@ -953,7 +1008,9 @@ impl eframe::App for Maker {
                 ui.horizontal(|ui| {
                     ui.colored_label(
                         MINT,
-                        if self.run.is_some() {
+                        if self.game {
+                            "游戏"
+                        } else if self.run.is_some() {
                             "试玩模式"
                         } else {
                             match self.tool {
@@ -982,7 +1039,11 @@ impl eframe::App for Maker {
                     (Key::ArrowDown, Key::S, w as isize),
                     (Key::Space, Key::Space, 0),
                 ] {
-                    if ctx.input(|i| i.key_pressed(k) || i.key_pressed(k2)) {
+                    if ctx.input(|i| {
+                        !i.modifiers.command
+                            && !i.modifiers.ctrl
+                            && (i.key_pressed(k) || i.key_pressed(k2))
+                    }) {
                         r.step((r.pos as isize + delta) as usize, time, &self.lib);
                         break;
                     }
@@ -991,12 +1052,25 @@ impl eframe::App for Maker {
             SidePanel::right("stats")
                 .default_width(285.)
                 .show(ctx, |ui| {
-                    title(ui, "试玩状态");
+                    title(
+                        ui,
+                        if self.game {
+                            "游戏状态"
+                        } else {
+                            "试玩状态"
+                        },
+                    );
                     ui.horizontal_wrapped(|ui| {
-                        let path = self.root.join("GridMaker.quick.json");
+                        let path = &self.slot;
                         if ui.button("快存 F6").clicked() || ctx.input(|i| i.key_pressed(Key::F6))
                         {
-                            r.note = write_json(&r.snapshot(&self.d), &path)
+                            r.note = path
+                                .clone()
+                                .and_then(|p| {
+                                    fs::create_dir_all(p.parent().unwrap())
+                                        .map_err(|e| e.to_string())?;
+                                    write_json(&r.snapshot(&self.d), &p)
+                                })
                                 .map(|_| "已写入快照".to_string())
                                 .unwrap_or_else(|e| e)
                         }
@@ -1006,8 +1080,8 @@ impl eframe::App for Maker {
                             ui.button("回溯 F8").clicked() || ctx.input(|i| i.key_pressed(Key::F8));
                         if load || back {
                             let result = if load {
-                                fs::read(&path)
-                                    .map_err(|e| e.to_string())
+                                path.clone()
+                                    .and_then(|p| fs::read(p).map_err(|e| e.to_string()))
                                     .and_then(|s| {
                                         serde_json::from_slice(&s).map_err(|e| e.to_string())
                                     })
@@ -1210,7 +1284,7 @@ impl eframe::App for Maker {
         if !held {
             self.drag = false
         }
-        if std::env::args().any(|x| x == "--smoke") {
+        if !self.game && std::env::args().any(|x| x == "--smoke") {
             let pickup = std::env::args().any(|a| a == "--pickup");
             if !pickup {
                 self.frames += 1
