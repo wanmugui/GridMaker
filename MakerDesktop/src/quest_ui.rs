@@ -53,6 +53,42 @@ fn option_rules(ui: &mut Ui, o: &mut V, db: &V, q: &V, template: bool) {
                 pick(ui, "shared", &mut o["common"], &items);
             });
         }
+        ui.collapsing("概率扣血", |ui| {
+            number(ui, "触发概率 %", &mut o["riskPercent"], 0);
+            if num(&o["riskPercent"]) > 100 {
+                o["riskPercent"] = json!(100);
+            }
+            number(ui, "扣除生命", &mut o["riskHp"], 0);
+        });
+        let mut silver = o["silverBurst"] == true;
+        if ui.checkbox(&mut silver, "获得银币时播放散落动效").changed() {
+            o["silverBurst"] = json!(silver);
+        }
+        let mut rescue = o["continueAtZero"] == true;
+        if ui.checkbox(&mut rescue, "生命归零时继续剧情（需指定下一页）").changed() {
+            o["continueAtZero"] = json!(rescue);
+        }
+        let mut transfer=o["transfer"].is_object();
+        if ui.checkbox(&mut transfer,"执行后转移玩家").changed() {
+            o["transfer"]=if transfer { json!({"map":1,"x":1,"y":1,"page":0}) } else {V::Null};
+        }
+        if transfer {
+            ui.small("地图、列、行从 1 开始。落点可选通路、起点或普通事件。");
+            for (key,label) in [("map","地图"),("x","列"),("y","行"),("page","打开事件页（0 不打开）")] {
+                number(ui,label,&mut o["transfer"][key],if key=="page"{0}else{1});
+            }
+        }
+        ui.collapsing("受伤转为回复", |ui| {
+            let mut items = vec![("", "未启用")];
+            for row in arr(db) {
+                items.push((st(&row["id"]), st(&row["name"])));
+            }
+            pick(ui, "absorb", &mut o["absorbKey"], &items);
+            number(ui, "持有时触发概率 %", &mut o["absorbPercent"], 0);
+            if num(&o["absorbPercent"]) > 100 {
+                o["absorbPercent"] = json!(100);
+            }
+        });
         let mut combat = o["enemy"].is_object();
         if ui.checkbox(&mut combat, "按属性战斗").changed() {
             o["enemy"] = if combat {
@@ -66,6 +102,10 @@ fn option_rules(ui: &mut Ui, o: &mut V, db: &V, q: &V, template: bool) {
             }
         }
         if combat {
+            let mut step = o["enemy"]["rounds"] == true;
+            if ui.checkbox(&mut step, "逐回合攻击").changed() {
+                o["enemy"]["rounds"] = json!(step);
+            }
             muted(ui, "我方先攻，击败敌人后执行奖励。超时算战败。");
             for (k, t) in [
                 ("hp", "敌方体力"),
@@ -110,25 +150,11 @@ fn option_rules(ui: &mut Ui, o: &mut V, db: &V, q: &V, template: bool) {
 impl Maker {
     fn quest_ui(&mut self, ui: &mut Ui) {
         title(ui, "任务与角色");
-        let sample = self.root.join("Audit/预言之下-验收/信号接力.grid.json");
-        if cfg!(local_pack)
-            && sample.is_file()
-            && ui.button("打开示例 · 信号接力").clicked()
-            && self.confirm()
-        {
-            self.open(sample);
-            self.file = None;
-            return;
+        if let Some(note) = self.d["quest"]["atlasNote"].as_str() {
+            ui.colored_label(GOLD, "自编关卡 · 资料来源");
+            muted(ui, note);
         }
-        if ui.button("打开示例 · 山口的信号").clicked() && self.confirm() {
-            let s: V = serde_json::from_str(include_str!("../example.json")).unwrap();
-            match scenes::build(&self.lib, &s) {
-                Ok(d) => self.replace(d, None),
-                Err(e) => self.note = e,
-            }
-            return;
-        }
-        if ui.button("检查工程").clicked() {
+        if ui.button("检查关卡").clicked() {
             self.note = match scenes::check(&self.lib, &self.d) {
                 Ok(w) => format!("检查通过 · {} 条提示", w.len()),
                 Err(e) => e,
@@ -145,12 +171,48 @@ impl Maker {
                 return;
             }
         }
+        ui.horizontal_wrapped(|ui| {
+            let count = q["texts"].as_object().map_or(0, |m| m.len());
+            ui.label(format!("工程对白 · {count} 条"));
+            if ui
+                .button("合并 JSON")
+                .on_hover_text("文本键到正文的对象。只补空缺，保留已有内容。")
+                .clicked()
+            {
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("对白表", &["json"])
+                    .pick_file()
+                {
+                    let data = fs::read_to_string(path).ok().and_then(|s| {
+                        serde_json::from_str::<V>(s.trim_start_matches('\u{feff}')).ok()
+                    });
+                    if let Some(m) = data
+                        .as_ref()
+                        .and_then(V::as_object)
+                        .filter(|m| m.iter().all(|(k, v)| !k.is_empty() && v.is_string()))
+                    {
+                        let mut added = 0;
+                        for (key, v) in m {
+                            if !st(v).trim().is_empty() && st(&q["texts"][key]).is_empty() {
+                                q["texts"][key] = v.clone();
+                                added += 1;
+                            }
+                        }
+                        self.note = format!("补入 {added} 条对白，请保存工程");
+                    } else {
+                        self.note = "无法读取对白表，请使用文本键到正文的 JSON 对象".into()
+                    }
+                }
+            }
+        });
         ui.collapsing("开局与成长", |ui| {
             number(ui, "随机种子", &mut q["seed"], 0);
             number(ui, "升级经验", &mut q["levelXp"], 1);
             for (k, t, n) in [
                 ("max", "体力上限", 6),
                 ("hp", "体力", 6),
+                ("maxEnergy", "能量上限", 100),
+                ("energy", "初始能量", 0),
                 ("attack", "攻击", 1),
                 ("defense", "防御", 0),
                 ("points", "属性点", 0),
@@ -162,7 +224,11 @@ impl Maker {
                     ui,
                     t,
                     &mut q["initial"][k],
-                    if k == "max" || k == "hp" { 1 } else { 0 },
+                    if k == "maxEnergy" || k == "max" || k == "hp" {
+                        1
+                    } else {
+                        0
+                    },
                 );
             }
         });
@@ -228,6 +294,11 @@ impl Maker {
                         edit(ui, "编号", &mut r["id"]);
                         edit(ui, "名称", &mut r["name"]);
                         if k == "actors" {
+                            let fallback = st(&scenes::entry(st(&r["id"]))["supportKey"]);
+                            if !fallback.is_empty() {
+                                muted(ui, format!("默认支援文本键 {fallback}"))
+                            }
+                            edit(ui, "支援文本键", &mut r["supportKey"]);
                             let mut counted = r["count"] != false;
                             if ui.checkbox(&mut counted, "计入好友及支援名单").changed() {
                                 r["count"] = json!(counted)

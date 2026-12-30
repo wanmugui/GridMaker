@@ -5,12 +5,19 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-eframe = { version="0.31", default-features=false, features=["glow","default_fonts"] }
+eframe = { version="0.31", default-features=false, features=["glow","x11","default_fonts"] }
 serde_json="1"
 serde={version="1",features=["derive"]}
 image={version="0.25", default-features=false,features=["png","jpeg","webp","gif"]}
-rfd="0.15"
 base64="0.22"
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen="0.2"
+wasm-bindgen-futures="0.4"
+js-sys="0.3"
+web-sys={version="0.3",features=["Window","Document","HtmlAudioElement","HtmlMediaElement","HtmlElement","EventTarget","Event","Storage","Response","Request","HtmlCanvasElement","HtmlInputElement","Blob","Url"]}
+console_error_panic_hook="0.1"
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rfd="0.15"
 rodio = { version = "0.20.1", default-features = false, features = ["wav", "vorbis", "mp3", "flac"] }
 [profile.dev]
 debug=0

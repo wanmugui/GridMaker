@@ -9,6 +9,16 @@ include!("../core.rs");
 mod play;
 #[path = "../scenes.rs"]
 mod scenes;
+/// 命令行工具只跑当前工程，不做旧版战役快照迁移（那份逻辑挂在编辑器的 project 模块上）。
+mod project {
+    use super::*;
+    pub(crate) fn upgrade_snapshot_source(_doc: &V) -> Result<V, String> {
+        Err("命令行不迁移旧版战役快照".into())
+    }
+    pub(crate) fn opening_index(i: usize) -> usize {
+        i
+    }
+}
 fn run() -> Result<V, String> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let arg = |n: usize| args.get(n).map(String::as_str).unwrap_or("");

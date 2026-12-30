@@ -1,4 +1,101 @@
 use super::*;
+fn dialog_font(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("dialogue".into()))
+}
+
+fn lettering(
+    p: &Painter,
+    text: &str,
+    size: f32,
+    width: f32,
+    base: Color32,
+    palette: &V,
+) -> std::sync::Arc<Galley> {
+    let mut job = eframe::egui::text::LayoutJob::default();
+    job.wrap.max_width = width.max(12.);
+    let mut rest = text;
+    let mut append = |s: &str, color| {
+        job.append(
+            s,
+            0.,
+            TextFormat {
+                font_id: dialog_font(size),
+                color,
+                italics: false,
+                line_height: Some(size * 1.37),
+                ..Default::default()
+            },
+        );
+    };
+    while !rest.is_empty() {
+        let next = palette
+            .as_object()
+            .into_iter()
+            .flat_map(|m| m.iter())
+            .filter(|(k, _)| !k.is_empty())
+            .filter_map(|(k, v)| Some((rest.find(k)?, k, st(v))))
+            .min_by_key(|(i, k, _)| (*i, std::cmp::Reverse(k.len())));
+        let Some((i, k, style)) = next else {
+            append(rest, base);
+            break;
+        };
+        if i > 0 {
+            append(&rest[..i], base);
+        }
+        let color = match style {
+            "red" => Color32::from_rgb(255, 69, 59),
+            "green" => Color32::from_rgb(117, 227, 61),
+            "gold" => GOLD,
+            _ => base,
+        };
+        append(k, color);
+        rest = &rest[i + k.len()..];
+    }
+    p.layout_job(job)
+}
+
+fn ink(p: &Painter, pos: Pos2, g: std::sync::Arc<Galley>, color: Option<Color32>) {
+    let unit = 1. / p.ctx().pixels_per_point();
+    if color.is_none() {
+        p.galley_with_override_text_color(
+            pos + vec2(unit, unit * 2.),
+            g.clone(),
+            Color32::from_black_alpha(178),
+        );
+    }
+    if let Some(c) = color {
+        p.galley_with_override_text_color(pos, g, c)
+    } else {
+        p.galley(pos, g, Color32::WHITE)
+    }
+}
+
+fn option_style(a: &V) -> (&'static str, Color32) {
+    let text = format!("{}{}", st(&a["type"]), st(&a["label"]));
+    let has = |s: &str| text.contains(s);
+    let gold = Color32::from_rgb(255, 210, 24);
+    let blue = Color32::from_rgb(78, 140, 255);
+    if has("遣返") {
+        ("IconEventRoleBG02", Color32::from_rgb(244, 55, 43))
+    } else if has("离开") || has("返回") || has("放弃") {
+        ("IconEventExitBG", Color32::WHITE)
+    } else if has("战斗") || has("迎战") || has("攻击") || a["enemy"].is_object() {
+        ("IconEventBattleBG", Color32::from_rgb(251, 61, 36))
+    } else if has("交易") || has("偷窃") || has("购买") || has("偷取") || num(&a["coins"]) < 0
+    {
+        ("IconEventCoinBG", gold)
+    } else if has("交友") || has("朋友") {
+        ("IconEventBangbooAddBG", MINT)
+    } else if has("支援") {
+        ("IconEventOpSupplyBG", blue)
+    } else if has("清障") || has("升级") || has("强化") {
+        ("IconEventDeviceBG", blue)
+    } else if num(&a["hp"]) > 0 {
+        ("IconEventOpHPRecoverBG", MINT)
+    } else {
+        ("IconEventInfoBG", MINT)
+    }
+}
 type FrameUV = Option<(TextureId, Rect)>;
 #[derive(Clone, Copy)]
 pub struct Cell {
@@ -18,6 +115,7 @@ pub struct Stage {
     texture: TextureHandle,
     start: Option<f64>,
     closing: Option<f64>,
+    reading: Option<(String, f64)>,
     result: Option<(V, Cell, String, f64)>,
     frozen: Vec<Cell>,
 }
@@ -104,21 +202,29 @@ impl Stage {
             cells: vec![],
             auto_pick: false,
             result_ready: false,
-            light: !std::env::args().any(|a| a == "--flat"),
+            light: !launch_args().any(|a| a == "--flat"),
             heights: Default::default(),
             model,
             shell,
             texture,
+            reading: None,
             start: None,
             closing: None,
             result: None,
             frozen: vec![],
         }
     }
+    pub fn holds(&self, id: TextureId) -> bool {
+        self.frozen
+            .iter()
+            .chain(self.result.iter().map(|r| &r.1))
+            .any(|c| c.frame.is_some_and(|f| f.0 == id))
+    }
     pub fn active(&self) -> bool {
         self.start.is_some()
     }
     pub fn reset(&mut self) {
+        self.reading = None;
         self.closing = None;
         self.start = None;
         self.result = None;
@@ -365,13 +471,26 @@ impl Stage {
     }
     pub fn show(&mut self, ctx: &Context, r: &mut Play, art: &mut art::Art, time: f64) {
         let result = self.result.clone();
+        let live_result = result.is_some() && self.closing.is_none() && r.prompt.is_some() && !r.ended;
         let (o, focus) = if let Some((o, mut cell, clip, t)) = result.clone() {
+            if live_result {
+                // Preserve the camera pose but sample the current atlas UV, not the click frame.
+                if let Some(live) = self.cells.iter().find(|c| c.i == cell.i) {
+                    cell.frame = live.frame.or(cell.frame);
+                }
+                ctx.request_repaint_after(std::time::Duration::from_millis(33));
+            }
             if !clip.is_empty() {
+                art.prioritize(&clip);
                 if let Some(frame) = art.frame(
                     &ctx.layer_painter(LayerId::background()),
                     &r.d,
                     &clip,
-                    time - t,
+                    if o["obstacleAt"].is_u64() {
+                        art.clip_time(&clip, if self.result_ready { time - t } else { 0. })
+                    } else {
+                        time - t
+                    },
                     Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
                 ) {
                     if !self.result_ready {
@@ -385,7 +504,12 @@ impl Stage {
             }
             (o, cell)
         } else if let Some(o) = r.prompt.clone() {
-            let Some(cell) = self.cells.iter().find(|c| c.i == r.pos).copied() else {
+            let Some(cell) = self
+                .cells
+                .iter()
+                .find(|c| c.i == r.obstacle_at().unwrap_or(r.pos))
+                .copied()
+            else {
                 return;
             };
             (o, cell)
@@ -408,8 +532,8 @@ impl Stage {
         let w = (bounds.width() * 0.94).min(bounds.height() * 1.83);
         let view = Rect::from_center_size(bounds.center(), vec2(w, w * 0.56));
         let target = Rect::from_center_size(
-            view.min + vec2(w * 0.278, w * 0.285),
-            vec2(w * 0.383, w * 0.342),
+            view.min + vec2(w * 0.324, w * 0.285),
+            vec2(w * 0.552, w * 0.492),
         );
         let rect = Rect::from_min_max(
             focus.rect.min.lerp(target.min, phase),
@@ -431,7 +555,7 @@ impl Stage {
                     14.,
                     Color32::from_rgba_unmultiplied(8, 12, 18, (255. * phase) as u8),
                 );
-                let cells = if result.is_some() {
+                let cells = if result.is_some() && !live_result {
                     &self.frozen
                 } else {
                     &self.cells
@@ -485,129 +609,316 @@ impl Stage {
                 if phase < 0.85 || self.closing.is_some() {
                     return;
                 }
-                let accent = if arr(&o["options"])
-                    .iter()
-                    .any(|a| a["type"] == "战斗" || a["label"] == "迎战")
-                {
-                    Color32::from_rgb(255, 113, 75)
+                let options = arr(&o["options"]);
+                let single = result.is_some()
+                    || options.is_empty()
+                    || options.len() == 1
+                        && matches!(st(&options[0]["label"]), "继续" | "结束对话");
+                let body = if result.is_some() {
+                    r.note.as_str()
                 } else {
-                    GOLD
+                    st(&o["text"])
                 };
+                let speed = num(&r.d["quest"]["lettersPerSecond"]);
+                let mut shown = body;
+                if single && speed > 0 && !body.is_empty() {
+                    if !self.reading.as_ref().is_some_and(|v| v.0 == body) {
+                        self.reading = Some((body.to_owned(), time));
+                    }
+                    let elapsed = time - self.reading.as_ref().unwrap().1;
+                    let n = (elapsed * speed as f64) as usize;
+                    if let Some((i, _)) = body.char_indices().nth(n + 1) {
+                        shown = &body[..i];
+                    }
+                } else {
+                    self.reading = None;
+                }
+                let lines = body
+                    .lines()
+                    .map(|s| s.chars().count() / 23 + 1)
+                    .sum::<usize>()
+                    .max(1);
+                let unit = (w / 1600.).clamp(0.65, 1.65);
+                let height = (if single { 205. } else { 253. + options.len() as f32 * 96. }) * unit
+                    + (lines - 1) as f32 * 24. * unit;
                 let side = Rect::from_min_max(
-                    area.min + vec2(w * 0.525, w * 0.042),
-                    area.max - vec2(w * 0.028, w * 0.032),
+                    area.min + vec2(w * if w < 1050. { 0.41 } else { 0.59 }, ((area.height() - height) * 0.42).max(12.)),
+                    area.max - vec2(12., 12.),
                 );
                 ui.scope_builder(UiBuilder::new().max_rect(side), |ui| {
                     ui.set_opacity(((phase - 0.85) / 0.15).clamp(0., 1.));
-                    ui.spacing_mut().item_spacing.y = 10.;
+                    ui.spacing_mut().item_spacing.y = 9.;
                     ScrollArea::vertical()
-                        .id_salt(("tv", st(&o["name"]), result.is_some()))
+                        .id_salt(("dialog", st(&o["id"]), body, result.is_some()))
                         .max_height(side.height())
                         .show(ui, |ui| {
-                            Frame::new()
-                                .fill(Color32::from_rgb(18, 21, 27))
-                                .stroke(Stroke::new(2_f32, Color32::from_rgb(78, 82, 89)))
-                                .corner_radius(18.)
-                                .inner_margin(20.)
+                            let width = ui.available_width();
+                            let name = st(&o["name"]);
+                            let rim = Color32::from_gray(49);
+                            let font = (20. * unit).max(15.);
+                            let pad = 35. * unit;
+                            let label = Frame::new()
+                                .fill(rim)
+                                .stroke((2. * unit, Color32::BLACK))
+                                .corner_radius(22. * unit)
+                                .inner_margin(Margin::symmetric((30. * unit) as i8, (6. * unit) as i8))
                                 .show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
-                                    let name = st(&o["name"]);
                                     ui.label(
                                         RichText::new(if name.is_empty() {
                                             "事件"
                                         } else {
                                             name
                                         })
-                                        .size(23.)
-                                        .strong()
-                                        .color(accent),
+                                        .font(dialog_font((19. * unit).max(15.)))
+                                        .color(
+                                            match st(&o["nameColor"]) {
+                                                "red" => Color32::from_rgb(245, 73, 65),
+                                                "green" => Color32::from_rgb(131, 228, 55),
+                                                _ => Color32::WHITE,
+                                            },
+                                        ),
                                     );
-                                    ui.separator();
-                                    let text = if result.is_some() {
-                                        r.note.as_str()
-                                    } else {
-                                        st(&o["text"])
-                                    };
-                                    ui.label(
-                                        RichText::new(if text.is_empty() {
-                                            "请选择行动。"
-                                        } else {
-                                            text
-                                        })
-                                        .size(20.)
-                                        .color(Color32::WHITE),
-                                    );
-                                    ui.add_space(12.);
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.colored_label(
-                                            MINT,
-                                            format!("体力  {} / {}", r.get("hp"), r.get("max")),
-                                        );
-                                        ui.colored_label(GOLD, format!("金币  {}", r.get("money")));
-                                    });
                                 });
-                            if result.is_some() {
-                                if ui
-                                    .add_sized(
-                                        [ui.available_width(), 52.],
-                                        Button::new(RichText::new("继续     Enter").size(18.))
-                                            .corner_radius(22.),
-                                    )
-                                    .clicked()
-                                    || ctx.input(|i| i.key_pressed(Key::Enter))
-                                {
-                                    leave = true
+                            ui.add_space(-ui.spacing().item_spacing.y - 7. * unit);
+                            ui.spacing_mut().item_spacing.y = 17. * unit;
+                            let text = if body.is_empty() {
+                                if single {
+                                    "…"
+                                } else {
+                                    "请选择行动。"
+                                }
+                            } else {
+                                body
+                            };
+                            let galley = lettering(
+                                ui.painter(),
+                                text,
+                                font,
+                                (width - pad * 2.).max(10.),
+                                Color32::WHITE,
+                                &o["textColors"],
+                            );
+                            let (card, response) = ui.allocate_exact_size(
+                                vec2(width, (galley.size().y + 112. * unit).max(if single { 165. } else { 216. } * unit)),
+                                if single {
+                                    Sense::click()
+                                } else {
+                                    Sense::hover()
+                                },
+                            );
+                            let paint = ui.painter();
+                            let tab = label.response.rect;
+                            paint.rect(card, 29. * unit, rim, (2. * unit, Color32::BLACK), StrokeKind::Inside);
+                            paint.rect_filled(Rect::from_min_max(pos2(card.left()+2.*unit,card.top()-3.*unit),pos2(tab.right()-12.*unit,card.top()+30.*unit)), 0., rim);
+                            paint.line_segment([card.left_top()-vec2(-unit,7.*unit),card.left_top()+vec2(unit,31.*unit)],(2.*unit,Color32::BLACK));
+                            paint.rect(card.shrink(8.*unit), 22.*unit, Color32::from_gray(23), (2.*unit, Color32::BLACK), StrokeKind::Inside);
+                            let inner = card.shrink(11. * unit);
+                            let full_uv = Rect::from_min_max(Pos2::ZERO, pos2(1.,1.));
+                            if let Some((id,uv)) = art.frame(paint, &V::Null, "HollowEventFrameBg", 0., full_uv) {
+                                paint.image(id, inner, uv, Color32::WHITE);
+                            }
+                            // Inset halftone; keep the outer frame and footer clear.
+                            let pitch = (5. * unit).max(4.);
+                            let mut mesh = epaint::Mesh::default();
+                            for row in 0..(inner.height()/pitch) as usize {
+                                let y = inner.top() + (row as f32 + 0.5)*pitch;
+                                let fade = (inner.bottom()-y)/inner.height();
+                                let pad = if y-inner.top()<14.*unit || inner.bottom()-y<14.*unit {14.*unit} else {2.*unit};
+                                let mut x = inner.left()+pad+pitch*(0.5*(row%2) as f32 + 0.5);
+                                while x < inner.right()-pad {
+                                    mesh.add_colored_rect(Rect::from_center_size(pos2(x,y),Vec2::splat(pitch*0.36)), Color32::from_black_alpha((25.+55.*fade) as u8));
+                                    x += pitch;
+                                }
+                            }
+                            paint.add(epaint::Shape::mesh(mesh));
+                            let active = if shown != body {
+                                lettering(
+                                    paint,
+                                    shown,
+                                    font,
+                                    (width - pad * 2.).max(10.),
+                                    Color32::WHITE,
+                                    &o["textColors"],
+                                )
+                            } else {
+                                galley
+                            };
+                            ink(paint, card.min + vec2(pad, 27. * unit), active, None);
+                            if single {
+                                let next = response.clicked()
+                                    || ctx.input(|i| {
+                                        i.key_pressed(Key::Enter)
+                                            || i.key_pressed(Key::Space)
+                                            || i.key_pressed(Key::Num1)
+                                    });
+                                paint.text(
+                                    card.right_bottom() - vec2(24., 12.),
+                                    Align2::RIGHT_BOTTOM,
+                                    "»",
+                                    FontId::proportional(28.),
+                                    if response.hovered() {
+                                        GOLD
+                                    } else {
+                                        Color32::WHITE
+                                    },
+                                );
+                                response.on_hover_cursor(CursorIcon::PointingHand);
+                                if next {
+                                    if shown != body {
+                                        self.reading = Some((body.to_owned(), time - 3600.));
+                                        return;
+                                    }
+                                    if result.is_some() || options.is_empty() {
+                                        leave = true
+                                    } else if r.enabled(&options[0]) {
+                                        picked = Some(options[0].clone())
+                                    }
                                 }
                                 return;
                             }
-                            for (j, a) in arr(&o["options"]).iter().enumerate() {
+                            let foot = Rect::from_min_max(
+                                card.left_bottom() + vec2(11., -54.) * unit,
+                                card.max - vec2(11., 11.) * unit,
+                            );
+                            paint.rect_filled(foot, 9., Color32::from_black_alpha(110));
+                            let stats = format!(
+                                "体力  {} / {}      金币  {}",
+                                r.get("hp"),
+                                r.get("max"),
+                                r.get("money")
+                            );
+                            let caption = o["footer"]
+                                .as_str()
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or(&stats);
+                            let foot_text = lettering(
+                                paint,
+                                caption,
+                                font * 0.92,
+                                foot.width() - 26.,
+                                GOLD,
+                                &V::Null,
+                            );
+                            ink(
+                                paint,
+                                foot.left_center() + vec2(15., -foot_text.size().y / 2.),
+                                foot_text,
+                                None,
+                            );
+                            for (j, a) in options.iter().enumerate() {
                                 let enabled = r.enabled(a);
-                                let mut label = st(&a["label"]).to_string();
-                                if label.is_empty() {
-                                    label = "继续".into()
+                                let (icon, tone) = option_style(a);
+                                let mut extra = vec![];
+                                if !st(&a["hint"]).is_empty() {
+                                    extra.push(st(&a["hint"]).to_owned())
                                 }
-                                for (k, t) in [("hp", "体力"), ("coins", "金币")] {
-                                    let n = num(&a[k]);
+                                for (key, title) in [("hp", "体力"), ("coins", "金币")] {
+                                    let n = num(&a[key]);
                                     if n != 0 {
-                                        label += &format!("    {t} {n:+}")
+                                        extra.push(format!("{title} {n:+}"))
                                     }
                                 }
                                 if let Some(b) = a["enemy"].as_object() {
-                                    label += &format!(
-                                        "   敌方体力 {} / 攻 {} / 防 {}",
-                                        num(&b["hp"]),
+                                    extra.push(format!(
+                                        "敌方体力 {}  攻 {}  防 {}",
+                                        r.enemy_health(a),
                                         b.get("attack").map(num).unwrap_or(0),
                                         b.get("defense").map(num).unwrap_or(0)
-                                    )
+                                    ));
                                 }
-                                if !enabled {
-                                    label += "    条件不足"
+                                if !enabled && !st(&a["hint"]).starts_with("录像未选") {
+                                    extra.push("条件不足".into())
                                 }
-                                let color = if a["enemy"].is_object()
-                                    || a["type"] == "战斗"
-                                    || a["label"] == "迎战"
-                                {
-                                    accent
+                                let name = a["label"]
+                                    .as_str()
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or("继续");
+                                let indent = width * 0.135;
+                                let avail = (width - indent - 116. * unit).max(24.);
+                                let title = lettering(
+                                    ui.painter(),
+                                    name,
+                                    font * 0.91,
+                                    avail,
+                                    Color32::WHITE,
+                                    &o["textColors"],
+                                );
+                                let sub = lettering(
+                                    ui.painter(),
+                                    &extra.join("    "),
+                                    font * 0.78,
+                                    avail,
+                                    Color32::from_gray(213),
+                                    &o["hintColors"],
+                                );
+                                let sub_h = if extra.is_empty() {
+                                    0.
                                 } else {
-                                    Color32::WHITE
+                                    sub.size().y + 4.
                                 };
-                                let b = Button::new(
-                                    RichText::new(format!("  {}    {label}", j + 1))
-                                        .size(18.)
-                                        .color(color),
-                                )
-                                .wrap()
-                                .min_size(vec2(ui.available_width(), 54.))
-                                .corner_radius(25.)
-                                .fill(Color32::from_rgb(12, 15, 20))
-                                .stroke(Stroke::new(1.5_f32, Color32::from_rgb(89, 99, 112)));
-                                let res = ui.add_enabled(enabled, b);
-                                if res.hovered() {
-                                    ui.painter().rect_stroke(
-                                        res.rect,
-                                        25.,
-                                        Stroke::new(2_f32, GOLD),
-                                        StrokeKind::Inside,
+                                let h = title.size().y + sub_h;
+                                let (mut bar, _) = ui.allocate_exact_size(
+                                    vec2(width, (h + 18. * unit).max(79. * unit)),
+                                    Sense::hover(),
+                                );
+                                bar.min.x += indent;
+                                let res =
+                                    ui.interact(bar, ui.id().with(("option", j)), Sense::click());
+                                let hot = enabled && res.hovered();
+                                let paint = ui.painter();
+                                let yellow = Color32::from_rgb(255, 222, 20);
+                                let dark = Color32::from_rgb(7, 8, 9);
+                                let radius = bar.height() / 2.;
+                                paint.rect(bar, radius, rim, (2. * unit, Color32::BLACK), StrokeKind::Inside);
+                                paint.rect(bar.shrink(6. * unit), radius - 6. * unit, if hot { yellow } else { dark }, (2. * unit, Color32::BLACK), StrokeKind::Inside);
+                                let center = bar.left_center() + vec2(40. * unit, 0.);
+                                let tint = if enabled { tone } else { Color32::GRAY };
+                                paint.circle_filled(center, 29. * unit, Color32::BLACK);
+                                if icon == "IconEventInfoBG" || !hud::sprite(art, paint, icon, center, 50. * unit, tint) {
+                                    paint.circle_stroke(center, 23. * unit, (5. * unit, tint));
+                                    for (row, len) in [18., 18., 7.].into_iter().enumerate() {
+                                        let start = center + vec2(-9., row as f32 * 8. - 9.) * unit;
+                                        paint.line_segment([start, start + vec2(len * unit, 0.)], (4. * unit, tint));
+                                    }
+                                    let badge = center + vec2(10., 11.) * unit;
+                                    paint.circle_filled(badge, 8. * unit, Color32::BLACK);
+                                    paint.circle_stroke(badge, 6. * unit, (4. * unit, tint));
+                                }
+                                let pos = bar.left_center() + vec2(79. * unit, -h * 0.5);
+                                let fg = if hot {
+                                    dark
+                                } else if enabled {
+                                    Color32::WHITE
+                                } else {
+                                    Color32::GRAY
+                                };
+                                ink(
+                                    paint,
+                                    pos,
+                                    title,
+                                    if hot || !enabled { Some(fg) } else { None },
+                                );
+                                if sub_h > 0. {
+                                    ink(
+                                        paint,
+                                        pos + vec2(0., h - sub_h + 4.),
+                                        sub,
+                                        if hot {
+                                            Some(dark)
+                                        } else if !enabled {
+                                            Some(Color32::GRAY)
+                                        } else {
+                                            None
+                                        },
+                                    );
+                                }
+                                if j < 9 {
+                                    paint.text(
+                                        bar.right_top() + vec2(-28., 21.) * unit,
+                                        Align2::CENTER_CENTER,
+                                        (j + 1).to_string(),
+                                        dialog_font((14. * unit).max(12.)),
+                                        if hot { dark } else { DIM },
                                     );
                                 }
                                 if enabled
@@ -629,7 +940,7 @@ impl Stage {
                                     picked = Some(a.clone())
                                 }
                             }
-                            if ui.button("返回地图    Esc").clicked() {
+                            if ui.link("返回地图    Esc").clicked() {
                                 leave = true
                             }
                         });
@@ -662,10 +973,23 @@ impl Stage {
             r.choose(&a, time);
             r.effect = Default::default(); // The modal plays this result itself.
             if a["type"] != "离开"
-                && (!st(&a["clip"]).is_empty() || !st(&a["result"]).is_empty() || r.ended)
+                && (!st(&a["clip"]).is_empty()
+                    || !st(&a["result"]).is_empty()
+                    || a["enemy"]["rounds"] == true
+                    || r.ended)
             {
                 self.frozen = self.cells.clone();
-                self.result = Some((o, focus, st(&a["clip"]).into(), time));
+                let mut panel = o;
+                if let Some(color) = a["resultDetailColor"].as_str() {
+                    panel["textColors"] = json!({});
+                    for line in r.note.lines().skip(1).filter(|line| !line.is_empty()) {
+                        panel["textColors"][line] = json!(color);
+                    }
+                }
+                if !st(&a["resultTitle"]).is_empty() {
+                    panel["name"] = a["resultTitle"].clone();
+                }
+                self.result = Some((panel, focus, st(&a["clip"]).into(), time));
             } else if r.prompt.is_none() {
                 self.frozen = self.cells.clone();
                 self.result = Some((o, focus, String::new(), time));

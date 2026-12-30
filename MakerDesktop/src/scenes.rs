@@ -3,12 +3,14 @@ use std::sync::OnceLock;
 pub fn catalog() -> &'static V {
     static CAT: OnceLock<V> = OnceLock::new();
     CAT.get_or_init(|| {
-        serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/catalog.json"))).unwrap()
+        enrich_catalog(
+            serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/catalog.json"))).unwrap(),
+        )
     })
 }
 pub fn entry(id: &str) -> &'static V {
     let cat = catalog();
-    let pool = if id.ends_with(|c: char| c.is_ascii_digit()) {
+    let pool = if id.starts_with("board") {"boards"} else if id.ends_with(|c: char| c.is_ascii_digit()) {
         "events"
     } else {
         "tiles"
@@ -98,8 +100,8 @@ pub fn build(lib: &V, s: &V) -> Result<V, String> {
     }
     let w = st(&m[0]["rows"][0]).chars().count();
     let h = arr(&m[0]["rows"]).len();
-    if !(3..=18).contains(&w) || !(3..=16).contains(&h) {
-        return Err("地图列数须为 3–18，行数须为 3–16".into());
+    if !(3..=64).contains(&w) || !(3..=64).contains(&h) {
+        return Err("地图列数须为 3–64，行数须为 3–64".into());
     }
     let mut layers = vec![];
     let mut names = vec![];
@@ -141,9 +143,19 @@ pub fn build(lib: &V, s: &V) -> Result<V, String> {
     d["w"] = json!(w);
     d["h"] = json!(h);
     d["radius"] = json!(ix(&s["radius"]).min(30));
+    if m.iter().any(|map| map["radius"].is_u64()) {
+        d["mapRadii"] = json!(m.iter().map(|map| map["radius"].as_u64().map(|v| v.min(30))).collect::<Vec<_>>());
+    }
     d["cells"] = layers.remove(0);
     d["others"] = V::Array(layers);
     d["mk17"] = json!({"names":names,"db":arr(&s["db"]),"seq":arr(&s["db"]).len()});
+    if m.iter().any(|row| row["depth"].is_i64()) {
+        d["mk17"]["depths"] = json!(m
+            .iter()
+            .enumerate()
+            .map(|(z, row)| row["depth"].as_i64().unwrap_or(z as i64))
+            .collect::<Vec<_>>());
+    }
     for link in arr(&s["links"]) {
         let coord = |a: &V| -> Result<(usize, usize, usize), String> {
             let (z, x, y) = (ix(&a[0]), ix(&a[1]), ix(&a[2]));
@@ -157,7 +169,10 @@ pub fn build(lib: &V, s: &V) -> Result<V, String> {
         if src == target {
             return Err("连接两端不能相同".into());
         }
-        let pair = link["pair"] != false;
+        if link["mode"] == "fall" && link["pair"] == true {
+            return Err("坠落连接只能单向".into());
+        }
+        let pair = link["mode"] != "fall" && link["pair"] != false;
         for ((z, x, y), (tz, tx, ty)) in [(src, target), (target, src)] {
             let c = &mut layer_mut(&mut d, z)[y * w + x];
             if c["t"] != "floor" || c["route17"].is_object() {
@@ -181,7 +196,7 @@ pub fn check(lib: &V, d: &V) -> Result<Vec<String>, String> {
     let mut exit = 0;
     let mut warnings = vec![];
     if let Some(k) = d["player"]["ref"].as_str() {
-        if !arr(&lib["sheets"]).iter().any(|a| a[0] == k)
+        if !matches!(k,""|"EventIconQuestion") && !arr(&lib["sheets"]).iter().any(|a| a[0] == k)
             && !k
                 .strip_prefix("img")
                 .and_then(|n| n.parse::<usize>().ok())
@@ -205,6 +220,9 @@ pub fn check(lib: &V, d: &V) -> Result<Vec<String>, String> {
         for (i, c) in arr(layer(d, z)).iter().enumerate() {
             let t = st(&c["t"]);
             let loc = format!("地图 {} ({},{})", z + 1, i % w + 1, i / w + 1);
+            if !c["breakable"].is_null() {
+                play::obstacle_prompt(lib, d, c, i).map_err(|e| format!("{loc} {e}"))?;
+            }
             if t == "customPickup" {
                 if !arr(&d["mk17"]["db"])
                     .iter()
@@ -248,11 +266,15 @@ pub fn check(lib: &V, d: &V) -> Result<Vec<String>, String> {
             if c["route17"].is_object() {
                 let a = &c["route17"];
                 let (x, y) = (ix(&a["x"]), ix(&a["y"]));
+                if a["mode"] == "fall" && !can_fall(d, z, a) {
+                    return Err(format!("{loc} 坠落需要下层空闲通路作为落点"));
+                }
                 if t != "floor"
+                    || ix(&a["z"]) >= maps(d)
                     || x >= w
                     || y >= h
                     || layer(d, ix(&a["z"]))[y * w + x]["t"] != "floor"
-                    || !matches!(st(&a["mode"]), "walk" | "portal")
+                    || !matches!(st(&a["mode"]), "walk" | "portal" | "fall")
                 {
                     return Err(format!("{loc} 连接无效"));
                 }
@@ -319,7 +341,7 @@ pub fn check(lib: &V, d: &V) -> Result<Vec<String>, String> {
             }
         }
     }
-    if start != 1 || exit == 0 {
+    if start != 1 || (exit == 0 && d["quest"]["inProgress"] != true) {
         return Err(format!(
             "需要唯一出发点和至少一个出口，实际 {start} / {exit}"
         ));

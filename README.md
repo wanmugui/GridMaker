@@ -37,3 +37,16 @@ cargo run --release --bin gridscene -- play example.json R,2,R,R,SAVE,1,LOAD,1,R
 源码仓库提供基础格、示例和简化渲染。图片、声音、模型、导出索引、大型场景及本地备份不随仓库发布。构建脚本在本机素材齐备时自动启用完整资源包。可设置环境变量 GRIDMAKER_PORTABLE=1 强制基础模式。素材版二进制会嵌入本地资源，发布前请检查授权。
 
 [编辑器使用说明](MakerDesktop/README.md) · [示例场景](MakerDesktop/example.json) · [任务运行时](MakerDesktop/src/quest.rs)
+
+## 网页版打包
+
+同一份引擎也能打成**单个离线 HTML**：引擎仍是这个 wasm（egui 试玩内核），关卡、图片、音频、字体全部内联，双击即可试玩，零外部请求。
+
+```bash
+bash web/build_engine.sh            # 从本仓库源码构建 web/maker.js 与 web/maker_bg.wasm
+python3 web/pack_web.py MakerDesktop/example.json out/example.html
+```
+
+- 图片按需裁到实际帧区、缩放并压成 WebP；音频压成 ogg（缺 `ffmpeg` 时原样内联）。
+- 素材从 `--assets` 指定的根目录读取（其中应有 `HollowTV/`、`Audio/` 与 `library.json`）；缺图时打包照常完成，只列出缺失的键。
+- 存档走浏览器 IndexedDB 多槽位；F5 重开、F6 存、F7 读、F8 回溯，与桌面版一致。

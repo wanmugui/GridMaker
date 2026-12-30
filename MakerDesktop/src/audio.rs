@@ -1,7 +1,20 @@
 use super::*;
+#[cfg(target_arch = "wasm32")]
+#[path = "audio_web.rs"]
+mod web;
+#[cfg(target_arch = "wasm32")]
+use web::Sink;
+#[cfg(not(target_arch = "wasm32"))]
 use rodio::{Decoder, OutputStream, OutputStreamHandle, Sink};
+#[cfg(not(target_arch = "wasm32"))]
 use std::io::BufReader;
-pub const CUES: [(&str, &str); 32] = [
+pub const CUES: [(&str, &str); 38] = [
+    ("placeBomb","放置炸弹"),
+    ("explodeBomb","炸弹引爆"),
+    ("breakWall", "破坏墙壁"),
+    ("breakHard", "破坏强化墙"),
+    ("dig", "开始挖掘"),
+    ("stoneBreak", "岩石碎裂"),
     ("key", "钥匙"),
     ("trap", "陷阱"),
     ("floorChange", "换层"),
@@ -75,8 +88,12 @@ pub fn defaults() -> V {
 }
 #[derive(Default)]
 pub struct Audio {
+    #[cfg(not(target_arch = "wasm32"))]
     root: PathBuf,
+    #[cfg(not(target_arch = "wasm32"))]
     device: Option<(OutputStream, OutputStreamHandle)>,
+    #[cfg(target_arch = "wasm32")]
+    playback_error: std::rc::Rc<std::cell::Cell<Option<String>>>,
     failed: bool,
     music: Option<Sink>,
     track: String,
@@ -100,16 +117,23 @@ pub struct Audio {
     pub heard: Vec<String>,
 }
 impl Audio {
-    pub fn new(root: &Path) -> Self {
+    pub fn new(_root: &Path) -> Self {
         let mut a = Self {
-            root: root.join("Audio"),
+            #[cfg(not(target_arch = "wasm32"))]
+            root: _root.join("Audio"),
             builtin: defaults(),
+            #[cfg(not(target_arch = "wasm32"))]
             quiet: std::env::args().any(|s| s == "--smoke"),
             ..Default::default()
         };
         a.refresh();
         a
     }
+    #[cfg(target_arch = "wasm32")]
+    fn refresh(&mut self) {
+        self.files = web::inventory();
+    }
+    #[cfg(not(target_arch = "wasm32"))]
     fn refresh(&mut self) {
         self.files = fs::read_dir(&self.root)
             .into_iter()
@@ -120,6 +144,7 @@ impl Audio {
             .collect();
         self.files.sort()
     }
+    #[cfg(not(target_arch = "wasm32"))]
     fn import(&mut self, path: &Path) -> Result<String, String> {
         let k = path
             .file_name()
@@ -167,6 +192,7 @@ impl Audio {
         if self.quiet {
             return;
         }
+        #[cfg(not(target_arch = "wasm32"))]
         if self.device.is_none() {
             match OutputStream::try_default() {
                 Ok(o) => self.device = Some(o),
@@ -177,6 +203,9 @@ impl Audio {
                 }
             }
         }
+        #[cfg(target_arch = "wasm32")]
+        let result = Sink::start(k, bgm, a, &self.files, &self.playback_error);
+        #[cfg(not(target_arch = "wasm32"))]
         let result = (|| -> Result<Sink, String> {
             if !allowed(k) {
                 return Err("音频须为 Audio 目录中的文件名".into());
@@ -206,7 +235,17 @@ impl Audio {
     }
     pub fn sync(&mut self, r: &mut Play, anim: Option<(&str, f64, f64)>, lib: &V) {
         let a = &r.d["audio"];
-        let k = if r.ended { "none" } else { music(a, r.z) };
+        let stage = if r.z == 1 && a["oracleBattle"].is_array() {
+            match r.get("d521") {
+                0 if r.pos == 747 && r.prompt.is_some() => Some(0usize),
+                1..=61 | 144 => Some(0),
+                62..=138 => Some(1),
+                _ => None,
+            }
+        } else { None };
+        let k = if r.ended { "none" } else {
+            stage.and_then(|i| a["oracleBattle"][i].as_str()).unwrap_or_else(|| music(a, r.z))
+        };
         if k != self.track {
             self.music = None;
             self.track = k.into();
@@ -235,10 +274,16 @@ impl Audio {
                 self.last = Some((trigger, 0))
             }
             let before = self.last.unwrap().1;
+            let dig;
             let bindings = if a["clips"][clip].is_array() {
                 &a["clips"][clip]
             } else {
-                &self.builtin[clip]
+                if clip.starts_with("EventState_Rock") && clip.ends_with("_DigBasis") {
+                    dig = json!([{"frame":12,"sound":indexed_sound("stoneBreak")}]);
+                    &dig
+                } else {
+                    &self.builtin[clip]
+                }
             };
             if let Some(sheet) = arr(&lib["sheets"]).iter().find(|s| s[0] == clip) {
                 let f = 1 + (elapsed * sheet[2].as_f64().unwrap_or(24.)) as usize;
@@ -247,8 +292,13 @@ impl Audio {
                     if n > before && n <= f && n <= ix(&sheet[7]) {
                         let k = st(&mark["sound"]);
                         r.sounds.push(
-                            if k == indexed_sound("spark") || k == indexed_sound("battleHit") {
-                                let id = if k == indexed_sound("spark") {
+                            if k == indexed_sound("stoneBreak")
+                                || k == indexed_sound("spark")
+                                || k == indexed_sound("battleHit")
+                            {
+                                let id = if k == indexed_sound("stoneBreak") {
+                                    "stoneBreak"
+                                } else if k == indexed_sound("spark") {
                                     "spark"
                                 } else {
                                     "battleHit"
@@ -276,6 +326,7 @@ impl Audio {
     pub fn begin(&mut self, d: &V) {
         self.refresh();
         self.open = true;
+        #[cfg(not(target_arch = "wasm32"))]
         if std::env::args().any(|a| a == "--markers") {
             self.tab = 2
         }
@@ -352,11 +403,15 @@ impl Maker {
         let mut looped = false;
         let m = Modal::new(Id::new("sound studio")).show(ctx,|ui|{
  ui.set_width(620.);
- ui.horizontal(|ui|{title(ui,"声音设置");if ui.button("导入音频").clicked(){if let Some(p)=rfd::FileDialog::new().add_filter("音频",&["wav","ogg","mp3","flac"]).pick_file(){a.status=a.import(&p).unwrap_or_else(|e|e)}}
+ ui.horizontal(|ui|{title(ui,"声音设置");
+ #[cfg(target_arch = "wasm32")]
+ if let Some(message) = a.playback_error.take() { a.status = message; }
+ #[cfg(not(target_arch = "wasm32"))]
+ if ui.button("导入音频").clicked(){if let Some(p)=rfd::FileDialog::new().add_filter("音频",&["wav","ogg","mp3","flac"]).pick_file(){a.status=a.import(&p).unwrap_or_else(|e|e)}}
  if ui.button("停止试听").clicked(){a.stop()}
  ui.with_layout(Layout::right_to_left(Align::Center),|ui|{if btn(ui,"应用",true){apply=true}if ui.button("取消").clicked(){cancel=true}});
  });
- muted(ui,if a.status.is_empty(){"文件保存在 Audio 目录，工程按文件名引用。导入后请在下方绑定。"}else{&a.status});
+ muted(ui,if !a.status.is_empty(){&a.status}else if cfg!(target_arch="wasm32"){"浏览器只读使用原音频库。若播放受限，请点击试听。"}else{"文件保存在 Audio 目录，工程按文件名引用。导入后请在下方绑定。"});
  ui.horizontal(|ui|{
  for(i,n)in ["音乐与音量","全局音效","动画帧","当前格"].iter().enumerate(){if ui.selectable_label(a.tab==i,*n).clicked(){a.tab=i}}
  });

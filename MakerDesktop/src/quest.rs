@@ -37,6 +37,17 @@ pub fn fields(d: &V) -> V {
             db.push(json!({"id":format!("{prefix}:{}",st(&a["id"])),"name":format!("{} · {label}",st(&a["name"])),"kind":"readonly"}));
         }
     }
+    let mut seen = std::collections::HashSet::new();
+    for z in 0..maps(d) {
+        for c in arr(layer(d, z)) {
+            let k = st(&c["event16"]["id"]);
+            if !k.is_empty() && seen.insert(k) {
+                for (p, label) in [("seenEvent", "触发"), ("doneEvent", "完成")] {
+                    db.push(json!({"id":format!("{p}:{k}"),"name":format!("{label} · {} · {k}",st(&c["name"])),"kind":"readonly"}));
+                }
+            }
+        }
+    }
     V::Array(db)
 }
 pub fn valid_key(d: &V, k: &str, write: bool) -> bool {
@@ -51,6 +62,8 @@ pub fn valid_key(d: &V, k: &str, write: bool) -> bool {
             | "attack"
             | "defense"
             | "max"
+            | "energy"
+            | "maxEnergy"
             | "points"
     ) || arr(&d["mk17"]["db"]).iter().any(|a| a["id"] == k)
         || !write
@@ -58,6 +71,9 @@ pub fn valid_key(d: &V, k: &str, write: bool) -> bool {
                 k,
                 "friends" | "steps" | "visits" | "wins" | "xp" | "level" | "supporters"
             ) || k.split_once(':').is_some_and(|(p, id)| {
+                if matches!(p, "seenEvent" | "doneEvent") {
+                    return !id.is_empty() && scenes::entry(id)["task"].is_string();
+                }
                 matches!(p, "actor" | "friend" | "support")
                     && !id.is_empty()
                     && (roster(d).iter().any(|a| a["id"] == id)
@@ -126,6 +142,23 @@ impl Play {
             .find(|a| a["id"] == o["common"])
             .unwrap_or(&V::Null)
     }
+    fn fight_key(&self, o: &V) -> String {
+        format!(
+            "combat:{}:{}:{}:{}",
+            self.z,
+            self.pos,
+            self.prompt.as_ref().map(|p| num(&p["id"])).unwrap_or(0),
+            st(&o["enemy"]["id"])
+        )
+    }
+    #[allow(dead_code)]
+    pub fn enemy_health(&self, o: &V) -> i64 {
+        self.stats
+            .get(&self.fight_key(o))
+            .copied()
+            .unwrap_or_else(|| num(&o["enemy"]["hp"]))
+            .max(1)
+    }
     fn battle(&self, o: &V, s: &mut Stats) -> bool {
         let b = &o["enemy"];
         if !b.is_object() {
@@ -134,18 +167,36 @@ impl Play {
         let attack = val(s, "attack", 0, 0)
             .saturating_sub(num(&b["defense"]))
             .max(1);
-        let turns = 1 + (num(&b["hp"]).max(1) - 1) / attack;
+        let key = self.fight_key(o);
+        let counter = format!("{key}:turn");
+        let elapsed = self.get(&counter);
+        let hp = self.enemy_health(o);
+        let manual = b["rounds"] == true;
+        let turns = if manual { 1 } else { 1 + (hp - 1) / attack };
+        let total = elapsed.saturating_add(turns);
         let hit = num(&b["attack"])
             .saturating_sub(val(s, "defense", 0, 0))
             .max(0);
-        let damage = if num(&b["limit"]) > 0 && turns > num(&b["limit"]) {
+        let remaining = if manual {
+            hp.saturating_sub(attack).max(0)
+        } else {
+            0
+        };
+        let damage = if num(&b["limit"]) > 0 && total > num(&b["limit"]) {
             i64::MAX
         } else {
-            hit.saturating_mul(turns - 1)
+            hit.saturating_mul(if remaining > 0 { 1 } else { turns - 1 })
         };
-        s.insert("turns".into(), turns);
+        s.insert("turns".into(), total);
+        if remaining > 0 {
+            s.insert(key, remaining);
+            s.insert(counter, total);
+        } else {
+            s.remove(&key);
+            s.remove(&counter);
+        }
         change(&self.d, s, "hp", "sub", damage, self.z, self.pos);
-        if val(s, "hp", 0, 0) == 0 {
+        if remaining > 0 || val(s, "hp", 0, 0) == 0 {
             return false;
         }
         let old = val(s, "level", 0, 0);
@@ -182,6 +233,7 @@ impl Play {
                 continue;
             }
             let i = (y - 1) * w + x - 1;
+            self.record_cell(z,i);
             let c = &mut layer_mut(&mut self.d, z)[i];
             if matches!(st(&c["t"]), "wall" | "floor")
                 && !(self.z == z && self.pos == i)
@@ -191,20 +243,34 @@ impl Play {
             }
         }
     }
+    // Runtime map changes are cell-local. Keep the pre-action value once per
+    // address, including when a move and explosion touch the same tile.
+    fn record_cell(&mut self,z:usize,i:usize) {
+        if let Some((_,undo))=self.history.last_mut() {
+            if !undo.iter().any(|(m,n,_)|(*m,*n)==(z,i)) {
+                undo.push((z,i,layer(&self.d,z)[i].clone()));
+            }
+        }
+    }
     fn remember(&mut self) {
-        let images = self.d["images"].take();
+        if self.replaying {
+            return;
+        }
+        let document = self.d.take();
         let snapshot = serde_json::to_value(&*self).unwrap();
-        self.d["images"] = images;
+        self.d = document;
         if self.history.len() >= 24 {
             self.history.remove(0);
         }
-        self.history.push(snapshot)
+        self.history.push((snapshot,Vec::new()))
     }
     pub fn rewind(&mut self) -> Result<(), String> {
-        let mut p: Self = serde_json::from_value(self.history.pop().ok_or("已到回溯起点")?)
+        let (state,undo)=self.history.pop().ok_or("已到回溯起点")?;
+        let mut p: Self = serde_json::from_value(state)
             .map_err(|e| e.to_string())?;
         p.history = std::mem::take(&mut self.history);
-        p.d["images"] = self.d["images"].take();
+        p.d = self.d.take();
+        for (z,i,old) in undo {layer_mut(&mut p.d,z)[i]=old;}
         p.sounds.clear();
         p.effect = Default::default();
         p.held_item.clear();
@@ -215,12 +281,70 @@ impl Play {
         json!({"version":1,"project":src,"state":self})
     }
     pub fn restore(src: &V, data: &V) -> Result<Self, String> {
-        if data["version"] != 1 || data["project"] != *src {
+        let old=&data["project"];
+        let migrate=old!=src;
+        if data["version"] != 1 || (migrate && crate::project::upgrade_snapshot_source(old)? != *src) {
             return Err("快照版本或工程不一致".into());
         }
         let mut p: Self =
             serde_json::from_value(data["state"].clone()).map_err(|e| e.to_string())?;
+        if migrate {
+            // Move the old pocket as a unit, including opened chest and destroyed walls.
+            if layer(old,0)[485]["name"]=="补给箱" && layer(src,0)[439]["name"]=="补给箱" {
+                for (from,to) in [(485usize,439usize),(486,440),(488,442)] {
+                    let mut tile=layer(&p.d,0)[from].clone();
+                    if tile==layer(old,0)[from] {tile=layer(src,0)[to].clone();}
+                    layer_mut(&mut p.d,0)[to]=tile;
+                    if p.z==0 && p.pos==from {p.pos=to;}
+                    for b in &mut p.bombs {if b.z==0 && b.at==from {b.at=to;}}
+                }
+                for i in [485usize,486,488,489] {layer_mut(&mut p.d,0)[i]=layer(src,0)[i].clone();}
+                if p.z==0 && p.pos==489 {p.pos=535;}
+                for b in &mut p.bombs {if b.z==0 && b.at==489 {b.at=535;}}
+            }
+            if layer(old,0)[395]["name"]=="预言家" && layer(src,0)[349]["name"]=="预言家" {
+                let remap=crate::project::opening_index;
+                let prev=layer(&p.d,0).clone();
+                if p.z==0 {
+                    if let Some(active)=p.prompt.as_ref(){
+                        if let Some(k)=arr(&prev[p.pos]["pages17"]).iter().position(|v|v==active || p.dialogue(v.clone())==*active){
+                            p.prompt=Some(p.dialogue(layer(src,0)[remap(p.pos)]["pages17"][k].clone()));
+                        }
+                    }
+                    p.pos=remap(p.pos);
+                }
+                for b in &mut p.bombs {if b.z==0 {b.at=remap(b.at);}}
+                for i in 0..arr(&prev).len(){
+                    let j=remap(i);
+                    if j!=i { layer_mut(&mut p.d,0)[j]=if prev[i]==layer(old,0)[i] {layer(src,0)[j].clone()} else {prev[i].clone()}; }
+                }
+                for i in 386..=399 {layer_mut(&mut p.d,0)[i]=layer(src,0)[i].clone();}
+            }
+            // Patch only unchanged event tables; keep collected tiles and runtime edits.
+            for z in 0..maps(src) {
+                for (i,c) in arr(layer(src,z)).iter().enumerate() {
+                    let before=&layer(old,z)[i]["pages17"];
+                    if before==&c["pages17"] || &layer(&p.d,z)[i]["pages17"]!=before {continue}
+                    if p.z==z && p.pos==i {
+                        if let Some(active)=p.prompt.as_ref() {
+                            if let Some(k)=arr(before).iter().position(|v|v==active || p.dialogue(v.clone())==*active) {
+                                p.prompt=Some(p.dialogue(c["pages17"][k].clone()));
+                            }
+                        }
+                    }
+                    layer_mut(&mut p.d,z)[i]["pages17"]=c["pages17"].clone();
+                }
+            }
+            for field in ["goals", "endings"] {
+                if p.d["quest"][field]==old["quest"][field] && old["quest"][field]!=src["quest"][field] {
+                    p.d["quest"][field]=src["quest"][field].clone();
+                }
+            }
+            if p.d["mk17"]["db"]==old["mk17"]["db"] {p.d["mk17"]["db"]=src["mk17"]["db"].clone();}
+        }
         validate(&p.d)?;
+        p.stats.entry("maxEnergy".into()).or_insert(100);
+        p.stats.entry("energy".into()).or_insert(0);
         if p.z >= maps(&p.d)
             || p.pos >= arr(layer(&p.d, p.z)).len()
             || p.d["w"] != src["w"]
@@ -241,8 +365,23 @@ pub fn validate_rules(d: &V) -> Result<(), String> {
     if !q.is_null() && !q.is_object() {
         return Err("任务配置需要对象".into());
     }
+    if !q["texts"].is_null()
+        && !q["texts"]
+            .as_object()
+            .is_some_and(|m| m.values().all(V::is_string))
+    {
+        return Err("对白表必须是文本键到正文的映射".into());
+    }
     let check = |r: &V, write: bool| -> Result<(), String> {
         let k = st(&r["key"]);
+        let source = st(&r["source"]);
+        if !source.is_empty() && !valid_key(d, source, false) {
+            return Err(format!("未知来源变量 {source}"));
+        }
+        let factor = st(&r["factorKey"]);
+        if !factor.is_empty() && !valid_key(d, factor, false) {
+            return Err(format!("未知倍率变量 {factor}"));
+        }
         if !valid_key(d, k, write) {
             return Err(format!("未知变量或只读字段 {k}"));
         }

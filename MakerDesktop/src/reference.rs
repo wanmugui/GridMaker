@@ -48,11 +48,39 @@ impl Maker {
         let q = self.filter.trim().to_lowercase();
         let w = (ui.available_width() - ui.spacing().item_spacing.x) / 2.;
         let mut group = "";
-        let rows: Vec<_> = arr(&scenes::catalog()["tiles"])
+        let lib = self.lib["terrain"].clone();
+        let mut extra=Vec::new();
+        for z in 0..maps(&self.d) {
+            for (i,c) in arr(layer(&self.d,z)).iter().enumerate(){
+                if arr(&c["pages17"]).is_empty(){continue}
+                let w=ix(&self.d["w"]).max(1);
+                let label=format!("{}\n{}·{},{}",st(&c["name"]),z+1,i%w+1,i/w+1);
+                let art=st(&c["ref"]);
+                if !q.is_empty() && !label.to_lowercase().contains(&q) && !art.to_lowercase().contains(&q) && !"工程事件".contains(&q) && !arr(&c["pages17"]).iter().any(|p|st(&p["name"]).to_lowercase().contains(&q)){continue}
+                extra.push(json!({"id":format!("live:{z}:{i}"),"label":label,"art":art,"group":"工程事件","effect":"复制事件及全部页面，沿用原变量","trigger":c["name"]}));
+            }
+        }
+        let mut used=std::collections::HashSet::new();
+        for (art,group) in arr(&self.lib["sheets"]).iter().map(|s|(st(&s[0]).to_owned(),"本地图集")).chain(arr(&self.d["images"]).iter().enumerate().map(|(i,_)|(format!("img{i}"),"工程图片"))) {
+            if art.is_empty() || !used.insert(art.clone()){continue}
+            let alias=match art.as_str(){"EventIconSlotmachine"=>"补给箱 物资箱", "EventIconItemBox"=>"箱子", "EventIconTreasure"=>"宝箱",_=>""};
+            if !q.is_empty() && !art.to_lowercase().contains(&q) && !group.contains(&q) && !alias.contains(&q){continue}
+            let short=art.trim_start_matches("EventIcon").trim_start_matches('_');
+            let label=if alias.is_empty(){short.chars().collect::<Vec<_>>().chunks(8).take(2).map(|s|s.iter().collect::<String>()).collect::<Vec<_>>().join("\n")}else{alias.replace(' ',"\n")};
+            extra.push(json!({"id":format!("image:{art}"),"label":label,"art":art,"group":group,"trigger":art,"effect":"仅替换格子图，不覆盖事件选项"}));
+        }
+        let items:Vec<_>=arr(&self.d["mk17"]["db"]).iter().filter(|v|v["kind"]=="item").map(|v|json!({
+ "id":format!("item:{}",st(&v["id"])),"group":"工程道具","base":"customPickup","trigger":"踏入拾取","effect":format!("{} · 数量在属性中调整",st(&v["name"])),"label":v["name"],"art":item_icon_name(item_icon(v))
+ })).collect();
+        let rows: Vec<_> = items
             .iter()
+            .chain(arr(&lib))
+            .chain(arr(&scenes::catalog()["tiles"]))
+            .chain(arr(&scenes::catalog()["boards"]))
+            .chain(extra.iter())
             .filter(|a| {
-                q.is_empty()
-                    || ["label", "id", "group", "effect", "example"]
+                st(&a["id"]).starts_with("live:") || st(&a["id"]).starts_with("image:") || q.is_empty()
+                    || ["label", "id", "group", "effect", "example", "art", "source"]
                         .iter()
                         .any(|k| st(&a[*k]).to_lowercase().contains(&q))
             })
@@ -84,21 +112,42 @@ impl Maker {
                                     Color32::from_rgb(34, 46, 61)
                                 },
                             );
-                            self.thumb(
-                                ui,
-                                a,
-                                Rect::from_center_size(
+                            if k.starts_with("item:") {
+                                hud::sprite(
+                                    &mut self.art,
+                                    ui.painter(),
+                                    st(&a["art"]),
                                     r.left_center() + vec2(21., 0.),
-                                    vec2(34., 32.),
-                                ),
-                            );
-                            ui.painter().text(
-                                r.left_center() + vec2(42., 0.),
-                                Align2::LEFT_CENTER,
-                                st(&a["label"]),
-                                FontId::proportional(14.),
-                                if on { MINT } else { Color32::WHITE },
-                            );
+                                    44.,
+                                    Color32::WHITE,
+                                );
+                            } else {
+                                self.thumb(
+                                    ui,
+                                    a,
+                                    Rect::from_center_size(
+                                        r.left_center() + vec2(21., 0.),
+                                        vec2(34., 32.),
+                                    ),
+                                );
+                            }
+                            ui.painter()
+                                .with_clip_rect(r.intersect(ui.clip_rect()))
+                                .text(
+                                    r.left_center() + vec2(42., 0.),
+                                    Align2::LEFT_CENTER,
+                                    if k.starts_with("board102") {
+                                        format!("{}\n{}", st(&a["label"]), &k[k.len() - 3..])
+                                    } else {
+                                        st(&a["label"]).to_owned()
+                                    },
+                                    FontId::proportional(if k.starts_with("board") {
+                                        12.
+                                    } else {
+                                        14.
+                                    }),
+                                    if on { MINT } else { Color32::WHITE },
+                                );
                         }
                         let res = res.on_hover_text(format!(
                             "{}  ·  {}\n{}\n右键查看复用说明",
@@ -107,9 +156,10 @@ impl Maker {
                             st(&a["effect"])
                         ));
                         if res.secondary_clicked() {
-                            self.guide.show_id(k)
+                            self.guide.show_id(a["base"].as_str().unwrap_or(k))
                         }
                         if res.clicked() {
+                            self.browser.selected = None;
                             self.paint = k.into();
                             self.tool = Tool::Tile
                         }
@@ -130,7 +180,7 @@ impl Maker {
             ui.horizontal(|ui| {
                 title(ui, "事件手册");
                 for (ev, name) in [(false, "基础格"), (true, "任务模板")] {
-                    let count=arr(&scenes::catalog()[if ev{"events"}else{"tiles"}]).len();
+                    let count = arr(&scenes::catalog()[if ev { "events" } else { "tiles" }]).len();
                     if btn(ui, &format!("{name}   {count}"), g.events == ev) && ev != g.events {
                         g.preview.clear();
                         g.events = ev;
@@ -307,6 +357,8 @@ impl Maker {
                         }
                         if !g.events {
                             if btn(ui, "使用画笔", true) {
+                                self.browser.selected = None;
+                                self.browser.tasks = false;
                                 self.paint = g.id.clone();
                                 self.tool = Tool::Tile;
                                 g.open = false
@@ -393,6 +445,19 @@ impl Maker {
                                         ui.label(v);
                                     });
                                 }
+                            }
+                            if let Some(skins) = a["sourceData"]["skins"].as_object() {
+                                let data = &a["sourceData"];
+                                ui.colored_label(
+                                    MINT,
+                                    format!(
+                                        "实体 {} · 状态机 {} · {} 套皮肤",
+                                        data["entity"]["ID"],
+                                        data["entity"]["StateMachine"],
+                                        skins.len()
+                                    ),
+                                );
+                                muted(ui, "NPC 默认待机可核对。专属交互图集和剧情分支待核对。");
                             }
                             if g.events {
                                 ui.colored_label(

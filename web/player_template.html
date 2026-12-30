@@ -1,0 +1,253 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>__TITLE__</title>
+<style>
+  html,body{margin:0;height:100%;background:#0f151d;color:#d9e8ef;font:14px system-ui;overflow:hidden}
+  #app{width:100vw;height:calc(100vh - 36px);display:block;touch-action:none;outline:none}
+  #boot{position:fixed;inset:0;display:grid;place-content:center;text-align:center;background:#0f151d;gap:10px}
+  #boot[hidden]{display:none}
+  #boot h1{color:#65e1bd;margin:0 0 8px;font-size:22px}
+  #boot p{margin:0;color:#8ba4b8}
+  #bar{position:fixed;right:4px;bottom:4px;z-index:3;background:#101820d8;padding:4px;border-radius:6px}
+  #bar button{margin-left:3px}
+  #msg{margin-right:6px;color:#8ba4b8}
+  #rec{position:fixed;inset:0;z-index:5;background:#070d14e8;display:none;overflow:auto;padding:28px}
+  #rec[open]{display:block}
+  #rec h2{margin:0 0 4px;color:#65e1bd;font-size:20px;letter-spacing:2px}
+  #rec .sub{color:#8ba4b8;font-size:12px;margin-bottom:16px}
+  #rec .list{max-width:860px;margin:0 auto}
+  #rec .row{display:grid;grid-template-columns:66px 1fr auto;gap:16px;align-items:center;
+    background:#111a24;border:1px solid #1e2c3a;border-radius:8px;padding:12px 16px;margin-bottom:10px}
+  #rec .row:hover,#rec .row:focus{background:#16222e;border-color:#2f4a5e}
+  #rec button.row{color:inherit;font:inherit;text-align:left;width:100%;cursor:pointer}
+  #rec button.row.empty{color:#5f7489;cursor:default}
+  #rec .no{color:#8ba4b8;font-size:15px;white-space:nowrap}
+  #rec .goal{color:#d9e8ef;font-size:15px}
+  #rec .meta{color:#65e1bd;font-size:12px;margin-top:3px}
+  #rec .time{color:#8ba4b8;font-size:12px;text-align:right;white-space:nowrap}
+  #rec .back{margin-top:10px;padding:8px 14px;cursor:pointer}
+</style>
+</head>
+<body>
+<div id="bar"><span id="msg"></span><button data-k="6">存储</button><button data-k="7">读取</button></div>
+<canvas id="app" tabindex="0" aria-label="__TITLE__"></canvas>
+<div id="boot"><div><h1>__TITLE__</h1><p id="bootmsg">正在载入…</p></div></div>
+<div id="rec" role="dialog" aria-modal="true" aria-label="记录">
+  <div class="list">
+    <h2 id="rectitle">記録</h2>
+    <div class="sub" id="recsub">选择要读取的记录，或按 Esc 返回游戏。读档会回到该记录当时的位置与进度。</div>
+    <div id="reclist"></div>
+    <button class="back" id="recback">返回</button>
+  </div>
+</div>
+
+<script>
+window.__PACK__ = __PACK_JSON__;
+</script>
+<script id="engine-src" type="text/plain">__ENGINE_JS__</script>
+
+<script type="module">
+const P = window.__PACK__;
+const $ = id => document.getElementById(id);
+const b64 = s => { const bin = atob(s), n = bin.length, out = new Uint8Array(n); for (let i = 0; i < n; i++) out[i] = bin.charCodeAt(i); return out; };
+
+const assets = new Map(Object.keys(P.assets).map(k => [k, b64(P.assets[k])]));
+const audios = new Map(Object.entries(P.audios));
+
+window.gmPackAsset = (name) => {
+  if (assets.has(name)) return assets.get(name);
+  (window.__missingAssets||(window.__missingAssets=[])).push(name);return null;
+};
+window.gmPackAudio=name=>audios.get(name)||((window.__missingAudio||(window.__missingAudio=[])).push(name), null);
+// Retry only the current loop in a trusted gesture. Dropped sinks lose src.
+function resumeGameLoop(){
+  const m=window.gmLoopMedia;
+  if(m?.paused && m.loop && m.hasAttribute('src')) m.play().catch(()=>{});
+}
+for(const event of ['touchend','pointerup','click','keydown'])
+  window.addEventListener(event,resumeGameLoop,true);
+
+// ---- 多槽位存档：槽位 1..4，记录含摘要与时间，正文与摘要分开存 ----
+const SLOT_KEYS = Array.from({length:24},(_,i)=>String(i+1));
+let db=null, pending=false, records={};
+const cache={}; for(const k of SLOT_KEYS) cache[k]='';
+const ready=new Promise(resolve=>{
+ const req=indexedDB.open('grid-saves',2);
+ req.onupgradeneeded=()=>{const d=req.result;if(!d.objectStoreNames.contains('slots'))d.createObjectStore('slots');if(!d.objectStoreNames.contains('meta'))d.createObjectStore('meta')};
+ req.onerror=req.onblocked=()=>resolve();
+ req.onsuccess=()=>{
+  db=req.result;
+  try{
+   const tx=db.transaction(['slots','meta'],'readonly');
+   const sl=tx.objectStore('slots'), me=tx.objectStore('meta');
+   let left=SLOT_KEYS.length*2;
+   const done=()=>{if(--left===0)resolve()};
+   for(const k of SLOT_KEYS){
+    const r1=sl.get(P.slot+':'+k); r1.onsuccess=()=>{cache[k]=String(r1.result||'');done()}; r1.onerror=done;
+    const r2=me.get(P.slot+':'+k); r2.onsuccess=()=>{if(r2.result)records[k]=r2.result;done()}; r2.onerror=done;
+   }
+  }catch(e){resolve()}
+ };
+});
+window.gmSlots=()=>JSON.stringify({current:window.gmCurrentSlot||'',records});
+window.gmLoad=slot=>{
+ if(!SLOT_KEYS.includes(String(slot)))throw new Error('无效槽位');
+ return cache[String(slot)]||'';
+};
+window.gmSlot=(slot,label,data)=>{
+ slot=String(slot);
+ if(!SLOT_KEYS.includes(slot)||!db)return '';
+ pending=true;
+ const now=new Date();
+ const meta={slot,label:String(label||''),time:now.toISOString(),stamp:now.toLocaleString('zh-CN',{hour12:false})};
+ const tx=db.transaction(['slots','meta'],'readwrite');
+ tx.objectStore('slots').put(String(data),P.slot+':'+slot);
+ tx.objectStore('meta').put(meta,P.slot+':'+slot);
+ tx.oncomplete=()=>{cache[slot]=String(data);records[slot]=meta;pending=false;window.gmCurrentSlot=slot;gmNotice('已保存到记录 '+slot)};
+ tx.onabort=()=>{pending=false;gmNotice('保存失败')};
+ return '';
+};
+window.gmNotice=t=>{$('msg').textContent=pending?'保存中…':t;};
+
+function closeDialog(){const box=$('rec');box.removeAttribute('open');window.__api?.command(0);$('app').focus();}
+let recMode='load';
+function openRecord(mode){
+ recMode=mode==='save'?'save':'load';
+ const box=$('rec');const list=$('reclist');list.innerHTML='';
+ box.dataset.mode=recMode;
+ $('rectitle').textContent=recMode==='save'?'保存记录':'記録';
+ $('recsub').textContent=recMode==='save'?'选择要写入的记录槽位，原有内容会被覆盖。按 Esc 取消。':'选择要读取的记录，或按 Esc 返回游戏。读档会回到该记录当时的位置与进度。';
+ const tabs=document.createElement('nav');tabs.style.cssText='display:flex;gap:6px;margin:10px 0;position:sticky;top:0;background:#101922;padding:4px;z-index:1';list.append(tabs);
+ const page=n=>{for(const [i,b] of [...list.querySelectorAll('[data-slot]')].entries())b.style.display=Math.floor(i/6)===n?'grid':'none';for(const [i,b] of [...tabs.children].entries())b.style.color=i===n?'#79efc7':'#acbac4';};
+ for(let i=0;i<4;i++){const tab=document.createElement('button');tab.textContent=`${6*i+1}–${6*i+6}`;tab.style.cssText='flex:1;background:#192b36;border:1px solid #36525a;border-radius:6px;min-height:38px;cursor:pointer';tab.onclick=()=>page(i);tabs.append(tab)}
+ for(const k of SLOT_KEYS){
+  const rec=records[k];
+  const b=document.createElement('button');b.className='row'+(rec?'':' empty');b.dataset.slot=k;
+  const parts=rec&&rec.label?rec.label.split('｜'):[];
+  const no=document.createElement('span');no.className='no';no.textContent=(recMode==='save'?'记录 ':'記録 ')+k;
+  const mid=document.createElement('span');
+  const goal=document.createElement('div');goal.className='goal';
+  goal.textContent=rec?(parts[0]||'已有记录'):(recMode==='save'?'—— 空记录，可写入 ——':'—— 空记录 ——');
+  const sub=document.createElement('div');sub.className='meta';
+  sub.textContent=rec?(parts.slice(1).join('　')):'';
+  mid.append(goal,sub);
+  const tm=document.createElement('span');tm.className='time';tm.textContent=rec?(rec.stamp||''):'';
+  b.append(no,mid,tm);
+  if(recMode==='save')b.onclick=()=>{window.__api?.saveSlot?.(k)};
+  else if(rec)b.onclick=()=>{window.__api?.loadSlot?.(k)};
+  else b.disabled=true;
+  list.appendChild(b);
+ }
+ page(Math.floor((Number(window.gmCurrentSlot)||1)-1)/6 | 0);box.scrollTop=0;
+ box.setAttribute('open','');
+ if(recMode==='save')window.__api?.command(0);
+}
+window.gmOpenRecords=save=>openRecord(save?'save':'load');
+window.gmCloseRecords=closeDialog;
+$('recback').onclick=closeDialog;
+$('rec').addEventListener('click',e=>{if(e.target===$('rec'))closeDialog()});
+addEventListener('keydown',e=>{if(e.key==='Escape'&&$('rec').hasAttribute('open')){e.preventDefault();e.stopImmediatePropagation();closeDialog()}},true);
+function act(n){if(pending)return;$('app').focus();window.__api?.command(+n)}
+for(const el of document.querySelectorAll('[data-k]'))el.onclick=()=>act(el.dataset.k);
+addEventListener('keydown',e=>{if(/^F[5678]$/.test(e.key)){e.preventDefault();e.stopImmediatePropagation();if(!e.repeat)act(e.key[1])}},true);
+window.gmPick = () => {};
+window.gmSave = () => {};
+window.gmStatus = (map, pos, playing) => { document.body.dataset.pos=map+":"+pos; document.body.dataset.playing = playing ? '1' : '0'; };
+
+async function boot() {
+  try {
+    const src = document.getElementById('engine-src').textContent;
+    const el = document.createElement('script');
+    el.textContent = src;
+    document.head.appendChild(el);
+    const api = window.__api;
+
+    await api.init({ module_or_path: b64(P.wasm) });   // 先初始化 wasm，supply 需要它
+    for (const [name, data] of Object.entries(P.files)) {
+      api.supply(name, b64(data), true);
+    }
+    await ready;api.solo(true);
+    await api.mount($('app'));
+    $('boot').hidden = true;
+    // 自动续上最近一次记录（与原单槽刷新续档行为一致）
+    if(!window.__resumed){
+      window.__resumed=true;
+      const last=Object.values(records).sort((a,b)=>String(b.time).localeCompare(String(a.time)))[0];
+      if(last&&cache[last.slot])api.loadSlot(last.slot);
+    }
+    $('app').focus();
+  } catch (e) {
+    $('bootmsg').textContent = '启动失败 · ' + (e && e.message ? e.message : e);
+    console.error(e);
+  }
+}
+boot();
+</script>
+<style>
+#pad{display:none;position:fixed;bottom:calc(12px + env(safe-area-inset-bottom));left:calc(14px + env(safe-area-inset-left));grid-template-columns:repeat(3,clamp(44px,12vmin,63px));gap:2px;pointer-events:none;user-select:none;-webkit-touch-callout:none}
+#pad button{pointer-events:auto;touch-action:none;width:100%;aspect-ratio:1;height:auto;padding:0;background:#13212ec4;color:white;border:1px solid #ffffff66;border-radius:14px;font:20px system-ui}
+#pad button.on{background:#bcf73c;color:#102032}body:has(#rec[open]) #pad,body:has(#boot:not([hidden])) #pad{display:none!important}
+:root{--dock:0px;--key:clamp(50px,14vmin,58px)}
+#app{position:fixed;inset:0;width:100vw;height:100vh;height:100dvh;margin:0}
+#bar{inset:auto 0 0;display:flex;align-items:center;justify-content:flex-end;gap:6px;height:var(--dock);padding:0 max(12px,env(safe-area-inset-right)) env(safe-area-inset-bottom);border-radius:0;background:linear-gradient(#131e27,#0b1118);box-shadow:inset 0 1px #334550}
+#bar button,#rec .back{cursor:pointer;display:inline-flex;align-items:center;justify-content:center;gap:9px;margin:0;height:35px;padding:0 14px;border-radius:8px;border:1px solid #384a55;color:#dae7ed;background:linear-gradient(#25333e,#17212b);font:600 13px system-ui;white-space:nowrap}
+#bar kbd{font:11px monospace;border:1px solid #ffffff30;border-radius:4px;padding:2px 4px;opacity:.72;pointer-events:none}
+#bar [data-k='6'],#rec .back{background:#133632;color:#79efc7;border-color:#397965}#bar [data-k='5']{color:#ffb595}
+#bar button:hover,#rec .back:hover{filter:brightness(1.3)}#bar button:active{transform:translateY(1px)}#msg{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.touch #pad{display:grid;grid-template-columns:repeat(3,var(--key));left:calc(5px + env(safe-area-inset-left));bottom:calc(var(--dock) + 10px + env(safe-area-inset-bottom))}
+#pad button{color:#adf5db;background:linear-gradient(#263945,#14212a);border:1px solid #45616d;border-radius:12px;font-size:16px}#pad button.on{background:#70e5bb;color:#102323}
+.touch #bar button{height:44px}.touch kbd{display:none}
+@media(max-width:600px){#bar{padding-inline:5px;gap:4px}#bar button{padding:0 9px;flex:1}kbd{display:none}#msg{position:absolute;bottom:100%;right:0;background:#101820}#rec{padding:14px}#rec .row{grid-template-columns:48px 1fr;gap:5px}#rec .time{grid-column:2;text-align:left}}
+@media(orientation:portrait){.touch #pad{z-index:4}.touch #bar{display:flex;justify-content:center}.touch #msg{position:absolute;bottom:100%}}
+.touch #pad{left:max(8px,env(safe-area-inset-left));bottom:calc(var(--dock) + 5px + env(safe-area-inset-bottom));gap:0}
+.touch #pad{isolation:isolate;touch-action:none;pointer-events:auto;border-radius:50%;background:radial-gradient(circle,#111d29aa 60%,#090f18a6 68%,#91b3bf66 69%,transparent 71%);clip-path:circle(50%)}
+.touch #pad:before,.touch #pad:after{content:'';position:absolute;inset:4px;z-index:-1;clip-path:polygon(33% 0,67% 0,67% 33%,100% 33%,100% 67%,67% 67%,67% 100%,33% 100%,33% 67%,0 67%,0 33%,33% 33%);background:linear-gradient(#93adbf,#0b131c 65%)}
+.touch #pad:after{inset:6px 6px 9px;background:radial-gradient(circle,#101922 9%,#364451 19%,#24313e 48%,#40505f)}
+.touch #pad button{background:transparent;border:0;border-radius:5px;font-size:15px;color:#dbf7ef;text-shadow:0 2px 2px #06111b;box-shadow:none}
+.touch #pad button.on{background:#68efbd50;color:#80ffd7;transform:scale(.93)}
+
+#bar button{clip-path:polygon(8px 0,100% 0,100% calc(100% - 8px),calc(100% - 8px) 100%,0 100%,0 8px);border-radius:0;box-shadow:inset 0 -3px #0004,inset 3px 0 #ffffff22;letter-spacing:1px}#bar button[data-k='6']{background:#64e6b5;color:#092721}#bar button[data-k='5']{background:#36262a;border-color:#71463c}
+@media(max-width:400px){#bar button{gap:3px;padding-inline:3px;letter-spacing:0;font-size:12px}#bar button svg{width:14px}.touch #bar{grid-template-columns:repeat(2,min(20vw,76px))}}
+@media(max-width:340px) and (orientation:portrait){.touch #bar{grid-template-columns:repeat(2,18vw)}#bar button svg{display:none}}
+#bar,.touch #bar{inset:auto max(6px,env(safe-area-inset-right)) max(3px,env(safe-area-inset-bottom)) auto;width:max-content;height:auto;padding:0;gap:4px;background:none;box-shadow:none}
+#bar,.touch #bar{bottom:max(10px,env(safe-area-inset-bottom));right:max(10px,env(safe-area-inset-right));gap:5px}
+#bar button,.touch #bar button{flex:none;height:48px;font-size:16px;gap:7px;padding:0 13px;opacity:.96}
+#bar button svg{width:20px;height:20px}.touch #pad button{font-size:21px}
+@media(max-width:420px){.touch #bar{flex-direction:column}.touch #bar button{width:100px}}
+#bar svg{width:14px;height:14px}#msg{position:absolute;bottom:100%;right:0;max-width:60vw;background:#08131fe6;pointer-events:none}
+</style>
+<div id="pad" aria-label="移动"><button style="grid-area:1/2" data-dir="Up" aria-label="上">▲</button><button style="grid-area:2/1" data-dir="Left" aria-label="左">◀</button><button style="grid-area:2/3" data-dir="Right" aria-label="右">▶</button><button style="grid-area:3/2" data-dir="Down" aria-label="下">▼</button></div>
+<script>
+(()=>{
+ const icons={6:'M4 3H16L21 8V21H3V3Z M8 3V9H16V3 M7 21V14H17V21',7:'M5 3H19V21H5Z M9 8H15 M9 12H15 M9 16H13 M3 7H6 M3 12H6 M3 17H6',8:'M3 4V10H9 M3 10A9 9 0 1 1 5 18 M12 7V13L16 15',5:'M20 4V10H14 M20 10A8 8 0 1 0 19 17 M10 9L14 12L10 15Z'};
+ for(const b of document.querySelectorAll('#bar button[data-k]'))b.insertAdjacentHTML('afterbegin',`<svg aria-hidden="true" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round" style="pointer-events:none;flex:none"><path d="${icons[b.dataset.k]}"/></svg>`);
+ const pad=document.getElementById('pad'),canvas=document.getElementById('app');
+ if(matchMedia('(any-pointer:coarse)').matches || (navigator.maxTouchPoints && matchMedia('(hover:none)').matches))document.documentElement.classList.add('touch');
+ let held,timer;
+ function step(){
+  if(!held||document.querySelector('#rec[open]'))return stop();
+  const key='Arrow'+held.button.dataset.dir;
+  for(const type of ['keydown','keyup'])canvas.dispatchEvent(new KeyboardEvent(type,{key,code:key,bubbles:true,cancelable:true}));
+ }
+ function stop(e){if(!held||(e?.pointerId!=null&&held.id!==e.pointerId))return;clearTimeout(timer);held.button.classList.remove('on');held=null}
+ pad.oncontextmenu=e=>e.preventDefault();
+ function steer(e){
+  const r=pad.getBoundingClientRect(),x=e.clientX-r.x-r.width/2,y=e.clientY-r.y-r.height/2;
+  const dir=Math.hypot(x,y)<12||Math.hypot(x,y)>r.width*.68?null:Math.abs(x)>Math.abs(y)?(x<0?'Left':'Right'):(y<0?'Up':'Down');
+  if(held?.button.dataset.dir===dir)return;
+  stop();if(!dir)return;
+  const button=pad.querySelector(`[data-dir="${dir}"]`);
+  held={button,id:e.pointerId};button.classList.add('on');step();
+  timer=setTimeout(function repeat(){if(held){step();if(held)timer=setTimeout(repeat,170)}},360);
+ }
+ pad.onpointerdown=e=>{if(!e.isPrimary||e.button!==0)return;e.preventDefault();canvas.focus({preventScroll:true});pad.setPointerCapture(e.pointerId);steer(e)};
+ pad.onpointermove=e=>{if(e.isPrimary&&pad.hasPointerCapture(e.pointerId))steer(e)};
+ for(const name of ['pointerup','pointercancel','lostpointercapture'])pad.addEventListener(name,stop);
+ for(const name of ['blur','pagehide','resize','visibilitychange'])window.addEventListener(name,stop,true);
+})();
+</script>
+</body>
+</html>

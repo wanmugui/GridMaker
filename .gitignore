@@ -6,6 +6,7 @@
 !/test_pack.py
 !/test_endings.py
 !/MakerDesktop/
+!/web/
 MakerDesktop/*
 !MakerDesktop/.gitignore
 !MakerDesktop/Cargo.toml
@@ -18,3 +19,7 @@ MakerDesktop/*
 !MakerDesktop/rules.txt
 !MakerDesktop/starter.json
 !MakerDesktop/example.json
+web/*
+!web/build_engine.sh
+!web/pack_web.py
+!web/player_template.html

@@ -1,6 +1,6 @@
 use super::*;
 fn lib() -> V {
-    serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/library.json"))).unwrap()
+    load_library()
 }
 fn select(r: &mut Play, i: usize) {
     let o = r.prompt.as_ref().unwrap()["options"][i].clone();
@@ -164,7 +164,7 @@ fn catalog_roundtrip() {
 #[cfg(local_pack)]
 fn sample_power() {
     let l = lib();
-    let s: V = serde_json::from_str(include_str!("../../事件参考/旧站重启.json")).unwrap();
+    let s: V = serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/旧站重启.json"))).unwrap();
     let d = scenes::build(&l, &s).unwrap();
     for option in [0, 1] {
         let mut r = Play::new(&d).unwrap();
@@ -193,6 +193,13 @@ fn elevation_visibility_channel_and_motion() {
     assert!(r.elevation(7) > 0.);
     r.stats.insert("ch1".into(), 0);
     assert!(r.elevation(7) < 0.);
+    r.step(5,1.,&l);
+    assert_eq!(r.pos,5);
+    assert!(!r.fogged(7), "走远后已探索格仍然可见");
+    assert!(r.fogged(8));
+    let restored:Play=serde_json::from_value(serde_json::to_value(&r).unwrap()).unwrap();
+    assert!(!restored.fogged(7));
+    assert!(restored.fogged(8));
     let mut tv = tv::Stage::new(&Context::default());
     let a = tv.height(0, 7, -0.32, 0.);
     assert_eq!(tv.height(0, 7, 0.18, 1.), a);
@@ -272,7 +279,7 @@ fn pickup_sequence() {
     let l = lib();
     let d = scenes::build(
         &l,
-        &serde_json::from_str(include_str!("../../事件参考/拾取与主角复位.json")).unwrap(),
+        &serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/拾取与主角复位.json"))).unwrap(),
     )
     .unwrap();
     let mut r = Play::new(&d).unwrap();
@@ -319,7 +326,7 @@ fn crystal_scene_never_grants_a_pickup() {
 #[cfg(local_pack)]
 fn custom_pickup_inventory() {
     let l = lib();
-    let mut s: V = serde_json::from_str(include_str!("../../事件参考/自定举物.json")).unwrap();
+    let mut s: V = serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/自定举物.json"))).unwrap();
     let d = scenes::build(&l, &s).unwrap();
     let mut r = Play::new(&d).unwrap();
     for i in 11..=13 {
@@ -342,7 +349,7 @@ fn audio_events_music_and_frame_markers() {
     let l = lib();
     let d = scenes::build(
         &l,
-        &serde_json::from_str(include_str!("../../事件参考/夜间中继站.json")).unwrap(),
+        &serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/夜间中继站.json"))).unwrap(),
     )
     .unwrap();
     let mut r = Play::new(&d).unwrap();
@@ -436,7 +443,7 @@ fn silent_output_device() {
 #[cfg(local_pack)]
 fn indexed_audio_inventory() {
     use rodio::Decoder;
-    let bank: V = serde_json::from_str(include_str!("../../事件参考/音频库.json")).unwrap();
+    let bank: V = serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/audio-bank.json"))).unwrap();
     let mut kinds = [0; 3];
     for row in arr(&bank) {
         let k = st(&row["file"]);
@@ -569,4 +576,397 @@ fn portable_quest_routes() {
         r.step(9, 5., &l);
         assert_eq!(r.ending, ending);
     }
+}
+
+#[cfg(local_pack)]
+#[test]
+fn local_event_choices_and_source_keys() {
+    let l = lib();
+    let mut total = 0;
+    let mut count = 0;
+    let mut key_count = 0;
+    for record in arr(&scenes::catalog()["events"])
+        .iter()
+        .filter(|v| v["task"] == "预言之下")
+    {
+        let id = st(&record["id"]);
+        let d = scenes::build(
+            &l,
+            &json!({"maps":[{"rows":["###","SaE","###"]}],"legend":{"a":id}}),
+        )
+        .unwrap();
+        count += 1;
+        let source = &record["sourceData"];
+        key_count += arr(&source["keys"]).len();
+        if source["useIdle"] == true {
+            assert_eq!(d["cells"][4]["ref"], source["skins"]["Default"]["Idle"]);
+        }
+        for (j, option) in arr(&record["options"]).iter().enumerate() {
+            let mut p = Play::new(&d).unwrap();
+            p.step(4, 0., &l);
+            let selected = p.prompt.as_ref().unwrap()["options"][j].clone();
+            if option["kind"] == "支援" || option["kind"] == "交易" {
+                assert!(!p.enabled(&selected));
+                p.stats.insert(
+                    if option["kind"] == "交易" {
+                        "money".into()
+                    } else {
+                        "friends".into()
+                    },
+                    1,
+                );
+            }
+            select(&mut p, j);
+            let exit = option["kind"] == "离开";
+            assert_eq!(p.get(&format!("doneEvent:{id}")), if exit { 0 } else { 1 });
+            assert_eq!(p.get(&format!("seenEvent:{id}")), 1);
+            assert_eq!(p.effect.0, st(&option["clip"]));
+            if exit {
+                assert_eq!(p.d["cells"][4]["event16"]["id"], id)
+            }
+            total += 1;
+        }
+    }
+    assert_eq!((count, total), (69, 155));
+    if key_count > 0 {
+        assert_eq!(key_count, 1578)
+    }
+}
+#[cfg(local_pack)]
+#[test]
+fn text_key_dialogue_and_support() {
+    let l = lib();
+    let id = "AutoEvent102070120";
+    let mut d=scenes::build(&l,&json!({"maps":[{"rows":["####","SabE","####"]}],"legend":{"a":id,"b":"AutoEvent102070105"}})).unwrap();
+    let event = &d["cells"][5]["event16"];
+    let key = st(&event["key"]).to_string();
+    d["quest"]["texts"] = json!({key:"样例开场","AutoEvent102070120_30":"样例交友","AutoEvent102070105_35":"样例支援"});
+    let mut p = Play::new(&d).unwrap();
+    p.step(5, 0., &l);
+    assert_eq!(p.prompt.as_ref().unwrap()["text"], "样例开场");
+    select(&mut p, 0);
+    assert_eq!(p.note, "样例交友");
+    p.step(6, 1., &l);
+    select(&mut p, 0);
+    assert!(p.note.contains("热望") && p.note.contains("样例支援"));
+}
+
+#[cfg(local_pack)]
+#[test]
+fn database_pickup_brush(){
+ let ctx=Context::default();
+ let mut m=Maker::new(&ctx, None).unwrap();
+ m.d=scenes::build(&m.lib,&json!({"maps":[{"rows":["#####","S...E","#####"]}],"db":[{"kind":"item","name":"饮料","id":"d1","energy":40,"init":0,"quickIcon":3}]})).unwrap();
+ m.z=0;
+ m.tool=Tool::Tile;
+ m.paint="item:d1".into();
+ m.paint_at(6);
+ layer_mut(&mut m.d,0)[6]["amount"]=json!(3);
+ m.d["mk17"]["db"][0]["quickIcon"]=json!(4);
+ let (art,_,label)=details::visual(&m.d,0,&layer(&m.d,0)[6],tile(&m.lib,"customPickup"),6,0.);
+ assert_eq!(art,"ActivePropsSkill04");
+ assert_eq!(label,"饮料 ×3");
+ scenes::check(&m.lib,&m.d).unwrap();
+ let mut p=Play::new(&m.d).unwrap();
+ p.step(6,0.,&m.lib);
+ assert_eq!(p.held_item,art);
+ assert_eq!(p.get("d1"),3);
+ p.step(7,1.,&m.lib);
+ p.step(6,2.,&m.lib);
+ assert_eq!(p.get("d1"),3);
+ p.use_item(&m.d["mk17"]["db"][0]);
+ assert_eq!((p.get("d1"),p.get("energy")),(2,40));
+}
+
+#[test]
+#[cfg(local_pack)]
+fn prophecy_first_clip() {
+    let l = lib();
+    let d = toolbar::decode_level(&l, include_str!(concat!(env!("OUT_DIR"), "/prophecy-01.scene.json"))).unwrap();
+    for (choices, expected) in [([1,2,3,3,2], [2,3,3]), ([1;5], [6,1,1])] {
+        let mut p = Play::new(&d).unwrap();
+        for i in 43..=48 { p.step(i,0.,&l); }
+        for n in [1,1,1,1,1,2,1,1,1,1,1,1] { select(&mut p,n-1); }
+        for (i, n) in choices.into_iter().enumerate() {
+            assert_eq!(p.prompt.as_ref().unwrap()["footer"], format!("剩余点数：{}",5-i));
+            assert_eq!(p.get("d5"),0);
+            select(&mut p,n-1);
+        }
+        assert_eq!(p.get("points"),0);
+        assert_eq!(["d1","d2","d3"].map(|k|p.get(k)),expected);
+        for _ in 0..3 { select(&mut p,0); }
+        assert_eq!(p.get("d5"),1);
+        for i in [61,74,87] { p.step(i,0.,&l); }
+        assert!(p.ended);
+    }
+}
+#[test]
+#[cfg(local_pack)]
+fn journey_branches() {
+    let l = lib();
+    let d = toolbar::decode_level(&l, include_str!(concat!(env!("OUT_DIR"), "/journey.scene.json"))).unwrap();
+    for (ally, ending, count) in [("eternal","friends",8), ("anger","home",1)] {
+        let mut p = Play::new(&d).unwrap();
+        for (i, k) in include_str!(concat!(env!("OUT_DIR"), "/journey.route.txt")).trim().split(',').enumerate() {
+            let k = if ally == "anger" && matches!(i,78|132|147|180|203|218|224|290) { "2" } else { k };
+            let old = (p.z,p.pos);
+            let w = ix(&d["w"]);
+            match k {
+                "R" => p.step(p.pos + 1,0.,&l),
+                "L" => p.step(p.pos - 1,0.,&l),
+                "D" => p.step(p.pos + w,0.,&l),
+                "U" => p.step(p.pos - w,0.,&l),
+                _ => select(&mut p,k.parse::<usize>().unwrap()-1),
+            }
+            if i == 34 { assert_eq!(p.get("d11"),0); }
+            if i == 52 { assert_eq!(p.get("money"),324); }
+            if p.z != old.0 {
+                let loc = (p.z,p.pos);
+                p.rewind().unwrap();
+                assert_eq!((p.z,p.pos),old);
+                p.step(if old.0==0 {old.1-1} else {old.1+1},0.,&l);
+                assert_eq!((p.z,p.pos),loc);
+                p = Play::restore(&d,&p.snapshot(&d)).unwrap();
+            }
+        }
+        assert!(p.ended);
+        assert_eq!(p.ending,ending);
+        assert_eq!(p.get(&format!("friend:{ally}")),1);
+        assert_eq!(p.get("friends"),count);
+        assert_eq!(p.get("d21"),1250);
+        assert_eq!(p.get("d26"),5);
+        assert_eq!(p.get("d28"),0);
+        assert_eq!(p.get("d29"),3);
+    }
+}
+#[test]
+#[cfg(local_pack)]
+fn manual_combat_preserves_turns_and_pays_once() {
+    let l = lib();
+    let d = toolbar::decode_level(&l,include_str!(concat!(env!("OUT_DIR"), "/journey.scene.json"))).unwrap();
+    let mut p = Play::replay(&d,&l,include_str!(concat!(env!("OUT_DIR"), "/journey.route.txt")),354).unwrap();
+    assert!(p.prompt.is_some());
+    let opt = json!({"label":"攻击","enemy":{"rounds":true,"hp":2500,"attack":510},"coins":27});
+    let gold=p.get("money");
+    let hp=p.get("hp");
+    p.choose(&opt,0.);
+    assert_eq!(p.get("money"),gold);
+    assert!(p.get("hp")<hp);
+    assert_eq!(p.enemy_health(&opt),2500-p.get("attack"));
+    p=Play::restore(&d,&p.snapshot(&d)).unwrap();
+    let first=p.enemy_health(&opt);
+    let quick=json!({"enemy":{"hp":2500,"attack":510},"coins":27});
+    assert_eq!(p.enemy_health(&quick),first);
+    p.choose(&quick,0.);
+    assert_eq!(p.get("money"),gold+27);
+    assert_eq!(p.get("turns"),3);
+    p.choose(&quick,0.);
+    assert_eq!(p.get("money"),gold+27);
+}
+
+#[test]
+#[cfg(local_pack)]
+fn journey_checkpoints_and_manual_route() {
+    let l = lib();
+    let d = toolbar::decode_level(&l, include_str!(concat!(env!("OUT_DIR"), "/journey.scene.json"))).unwrap();
+    let fast = include_str!(concat!(env!("OUT_DIR"), "/journey.route.txt")).trim();
+    let manual = include_str!(concat!(env!("OUT_DIR"), "/journey.manual.txt")).trim();
+    for (step, _) in toolbar::JOURNEY_STOPS {
+        let p = Play::replay(&d, &l, fast, step).unwrap();
+        assert!(!p.ended && p.sounds.is_empty());
+        assert_eq!(p.prompt.is_some(),matches!(step,31|36|77|387));
+    }
+    let a = Play::replay(&d,&l,fast,fast.split(',').count()).unwrap();
+    let b = Play::replay(&d,&l,manual,manual.split(',').count()).unwrap();
+    assert!(a.ended && b.ended);
+    assert_eq!(a.stats,b.stats);
+    assert_eq!(a.ending,b.ending);
+}
+#[test]
+#[cfg(local_pack)]
+fn prophecy_script_reaches_first_growth() {
+    let l=lib();
+    let d=toolbar::decode_level(&l,include_str!(concat!(env!("OUT_DIR"), "/prophecy.scene.json"))).unwrap();
+    let route=include_str!(concat!(env!("OUT_DIR"), "/prophecy.route.txt"));
+    let at=|i| Play::replay(&d,&l,route,i).unwrap();
+    for (n,stamp) in [(6,14.3),(10,19.),(25,55.),(31,77.),(41,97.5),(47,114.),(50,120.5),(63,145.)] {
+        assert_eq!(at(n).prompt.unwrap()["sourceTime"].as_f64(),Some(stamp));
+    }
+    assert_eq!(at(26).note,"力量已提升\n力量：1=>2\n攻击：5=>6\n暴击伤害：150%=>151%");
+    let v=at(43);
+    assert!(!v.enabled(&v.prompt.as_ref().unwrap()["options"][0]));
+    assert_eq!(at(50).get("d11"),26);
+    assert_eq!(at(52).get("hp"),34);
+    let growth=at(63);
+    assert_eq!(growth.get("hp"),10);
+    assert_eq!(growth.get("money"),324);
+    let p=at(65);
+    assert!(!p.ended && p.prompt.is_none());
+    for (step, hp, coins, attack) in [
+        (73,26,324,6),(87,43,904,6),(97,19,1690,6),(116,38,2270,6),
+        (142,59,2850,6),(148,59,600,8),(158,41,948,8),(179,41,948,8),
+        (189,31,1344,8),(198,27,2004,13),(205,24,2004,13),(218,14,2400,15),
+    ] {
+        let v=at(step);
+        assert!(v.prompt.is_some(),"step {step}");
+        assert_eq!(["hp","money","attack"].map(|k|v.get(k)),[hp,coins,attack],"step {step}");
+    }
+    let room=at(248);
+    let opts=&room.prompt.as_ref().unwrap()["options"];
+    assert_eq!([0,1,2].map(|i:usize|room.enabled(&opts[i])),[false,true,false]);
+    let failed=at(268);
+    assert_eq!((failed.get("hp"),failed.get("d35")),(50,4));
+    let shoes=at(290);
+    assert_eq!(["d37","d7","friends","hp","money"].map(|k|shoes.get(k)),[2,5,2,60,1901]);
+    let south=at(381);
+    assert_eq!(["hp","money","attack","d8","d9"].map(|k|south.get(k)),[38,5777,19,20,5]);
+    for (i,can_buy) in [(398,false),(521,true)] {
+        let p=at(i);
+        assert_eq!(p.enabled(&p.prompt.as_ref().unwrap()["options"][0]),can_buy);
+        assert!(!p.enabled(&p.prompt.as_ref().unwrap()["options"][1]));
+    }
+    let smith=at(597);
+    assert!(!smith.enabled(&smith.prompt.as_ref().unwrap()["options"][0]));
+    let west=at(647);
+    assert_eq!(["money","attack","hp","d56","d57","d64"].map(|k|west.get(k)),[6485,29,73,1,1,1]);
+    let mut back=at(74);
+    let original=back.d.clone();
+    let pos=back.pos;
+    back.step(back.pos+ix(&d["w"]),0.,&l); back.step(back.pos+1,0.,&l); back.step(back.pos+1,0.,&l);
+    assert!(back.d!=original);
+    for _ in 0..3 {back.rewind().unwrap();}
+    assert_eq!(back.pos,pos);
+    assert_eq!(back.d,original);
+    let gift=at(769);
+    assert_eq!(gift.get("d21"),0);
+    let placed=at(803);
+    assert_eq!(placed.bombs[0].left,3);
+    assert_eq!(placed.get("d31"),1);
+    let mut fuse=at(805);
+    assert_eq!(fuse.bombs[0].left,1);
+    let at_bomb=fuse.bombs[0].at;
+    fuse.step(fuse.pos-1,0.,&l);
+    for i in [at_bomb-1,at_bomb+1] {assert_eq!(layer(&fuse.d,0)[i]["t"],"floor");}
+    fuse.rewind().unwrap();
+    for i in [at_bomb-1,at_bomb+1] {assert_eq!(layer(&fuse.d,0)[i]["t"],"wall");}
+    assert_eq!(fuse.bombs[0].left,1);
+    let book=at(833);
+    assert_eq!(["money","hp","d3","d8","d9","d10","d22","d23","d24"].map(|k|book.get(k)),[12961,295,11,40,10,2,1562,1952,1952]);
+    let blast=at(924);
+    assert_eq!(blast.bombs[0].left,3);
+    assert!(at(927).bombs.is_empty());
+    let shield=at(982);
+    assert_eq!(["money","hp","attack","d1","d2","d3","d7","d8","d31","d61"].map(|k|shield.get(k)),[1707,392,32,18,16,13,17,48,0,1]);
+    for (step,hp,attack,money) in [(1032,392,42,1707),(1054,436,42,2643),(1071,414,45,3579),(1085,393,43,4515),(1100,353,47,5475),(1127,483,47,6411),(1140,437,51,7347),(1155,412,55,8259),(1165,387,55,9147),(1186,387,55,16947)] {
+        let run=at(step);
+        assert_eq!(["hp","attack","money","d78"].map(|k|run.get(k)),[hp,attack,money,800],"step {step}");
+    }
+    let greed=at(1186);
+    assert_eq!(["d1","d2","d3","d101","d102","friend:greed"].map(|k|greed.get(k)),[26,17,15,8,1,1]);
+    let theft=at(1268);
+    assert_eq!(["money","d31","d65","d104"].map(|k|theft.get(k)),[17878,1,1,1]);
+    for (percent,page) in [(0,3),(100,11)] {
+        let mut run=at(1199);
+        let seed=run.seed;
+        run.prompt.as_mut().unwrap()["options"][0]["chancePercent"]=json!(percent);
+        select(&mut run,0);
+        assert_eq!(run.prompt.as_ref().unwrap()["id"],page);
+        run.rewind().unwrap();
+        assert_eq!(run.seed,seed);
+    }
+    let mentor=at(1285);
+    assert_eq!(["money","attack","d1","d21","d31","d105"].map(|k|mentor.get(k)),[8874,63,30,11,2,2]);
+    let gate=at(1299);
+    assert_eq!([gate.get("d106"),gate.get("d107")],[1,0]);
+    let anger=at(1445);
+    assert_eq!(["money","hp","attack","d1","d2","d3","d78","d146","d148","friend:anger"].map(|k|anger.get(k)),[1305,321,74,31,21,21,1600,55,1,1]);
+    let price=at(1536);
+    assert_eq!([price.get("d151"),price.get("d152")],[625,27]);
+    assert!(!price.enabled(&price.prompt.as_ref().unwrap()["options"][1]));
+    let joy=at(1663);
+    assert_eq!(["money","hp","attack","d1","d2","d3","d10","d31","d78","friend:patience","friend:joy"].map(|k|joy.get(k)),[17110,303,70,29,23,34,5,3,2400,1,1]);
+    let mut scaled=at(1638);
+    scaled.stats.insert("attack".into(),50);
+    select(&mut scaled,0);
+    select(&mut scaled,0);
+    assert_eq!(scaled.get("money"),870+5000+6600);
+    assert_eq!(at(1738).get("d164"),26);
+    assert_eq!(at(1949).get("money"),33101);
+    assert_eq!(at(1970).get("money"),85818);
+    let sword=at(2045);
+    assert_eq!(["hp","money","attack","d1","d2","d3","d6","d7","d8","d9","d10","d164","d193","friends"].map(|k|sword.get(k)),[386,21208,119,39,33,52,223,28,186,51,6,38,1,8]);
+    assert_eq!(at(2124).get("d164"),38);
+    assert_eq!(at(2155).get("d164"),40);
+    let officer=at(2210);
+    assert_eq!(["hp","money","attack","d1","d2","d3","d6","d7","d8","d9","d10","d164","d213","friends"].map(|k|officer.get(k)),[381,28531,171,48,36,64,232,31,235,63,7,42,1,9]);
+    let dog=at(2250);
+    assert_eq!([dog.get("friend:dog"),dog.get("d62")],[1,1]);
+    let shield=at(2281);
+    assert_eq!(["hp","money","d61","d62","d63","friends"].map(|k|shield.get(k)),[531,23531,0,0,1,11]);
+    for pct in [0,100] {
+        let mut fight=at(2321);
+        fight.prompt.as_mut().unwrap()["options"][0]["absorbPercent"]=json!(pct);
+        let seed=fight.seed;
+        select(&mut fight,0);
+        assert_eq!(fight.get("hp"),if pct==100 {587} else {475});
+        fight.rewind().unwrap();
+        assert_eq!((fight.seed,fight.get("hp")),(seed,531));
+    }
+    let plaza=at(2466);
+    assert_eq!(["hp","money","d31"].map(|k|plaza.get(k)),[465,91433,1]);
+    let boost=at(2558);
+    assert_eq!(["hp","money","attack","d1","d2","d3","d6","d7","d8","d9","d10","d164"].map(|k|boost.get(k)),[1240,6464,339,66,54,75,260,43,257,69,10,50]);
+    assert_eq!([at(2672).get("attack"),at(2731).get("hp")],[354,164]);
+    let armor=at(2743);
+    assert_eq!(["d265","friends","hp","money"].map(|k|armor.get(k)),[1,13,2164,4582]);
+    let blade=at(2873);
+    assert_eq!(["d268","d269","attack","hp"].map(|k|blade.get(k)),[15,1,732,148]);
+    assert_eq!([at(2891).get("d247"),at(2895).get("d247")],[3595,851]);
+    let mut dark=at(2905); select(&mut dark,0);
+    assert_eq!((dark.z,dark.get("friends"),dark.get("attack")),(1,14,728));
+    assert!(!dark.fogged(dark.pos));
+    assert!(dark.fogged(dark.pos+4));
+    dark.rewind().unwrap();
+    assert_eq!(dark.z,0);
+    assert!(!dark.fogged(dark.pos+4));
+    let inn=at(2944);
+    assert_eq!([inn.get("hp"),inn.get("money")],[30,3582]);
+    let wave=at(3174);
+    assert_eq!([wave.get("hp"),wave.get("money")],[987,68328]);
+    let jail=at(3312);
+    assert_eq!(["money","d2","d3","d266","d350"].map(|k|jail.get(k)),[28739,73,98,1,1]);
+    let lesson=at(3415);
+    assert_eq!(["hp","money","d3"].map(|k|lesson.get(k)),[632,7034,109]);
+    let rock=at(3487);
+    assert_eq!(["d384","hp","money","attack"].map(|k|rock.get(k)),[1,838,16983,812]);
+    let trained=at(3604);
+    assert_eq!(["hp","money","attack","d1","d2","d3","d7","d8","d10","d387"].map(|k|trained.get(k)),[1266,22218,844,97,82,115,60,387,16,109]);
+    let final_lesson=at(3897);
+    assert_eq!(["hp","money","attack","d2"].map(|k|final_lesson.get(k)),[1465,32061,928,100]);
+    let hero=at(4012);
+    assert_eq!(["hp","attack","d523","d524","d529"].map(|k|hero.get(k)),[1179,955,-424,668,5]);
+    let down=at(4028);
+    assert!(!down.ended && down.prompt.is_some());
+    assert_eq!([down.get("hp"),down.get("d532")],[0,-217]);
+    let mut last=at(4092);
+    assert_eq!(["d530","d531","hp","attack","d536","d2"].map(|k|last.get(k)),[6360962,688,999297,9550,7,200]);
+    select(&mut last,0);
+    assert_eq!(last.get("d530"),-7639038);
+    let mut farewell=at(4106);
+    let people=arr(layer(&farewell.d,2)).iter()
+        .filter(|c|st(&c["name"]).starts_with("道别 · ")).collect::<Vec<_>>();
+    assert_eq!(people.len(),16);
+    for person in people {
+        let idle=&person["pages17"][0]["ref"];
+        assert!(arr(&l["sheets"]).iter().any(|sheet|sheet[0]==*idle && num(&sheet[7])>1),"{idle}");
+    }
+    select(&mut farewell,0);
+    assert_eq!(farewell.silver_burst.unwrap().3,5000);
+    let end_run=at(4176);
+    assert!(end_run.ended);
+    assert_eq!(end_run.ending,"together");
+    assert_eq!((end_run.z,end_run.get("d542"),end_run.get("d78")),(2,16,74000));
+    let end=at(219);
+    assert_eq!(["hp","d31","d8","d9","friend:eternal"].map(|k|end.get(k)),[29,1,28,7,1]);
+    assert_eq!(["d1","d2","d3","d7","d8","d9","d15"].map(|k|p.get(k)),[2,3,5,1,16,4,1]);
 }
