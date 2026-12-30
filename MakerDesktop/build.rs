@@ -14,8 +14,9 @@ fn main() {
 
     // (source, fallback, out_name)
     // A fallback starting with '@' is a repository file copied when the pack is
-    // missing; any other fallback is written literally. A source beginning with
-    // '!' is mandatory for local_pack: if it is absent the build stays portable.
+    // missing; any other fallback is written literally. If any source is absent
+    // the build stays portable (cfg(local_pack) off) unless GRIDMAKER_PORTABLE
+    // is set, in which case every source goes straight to its fallback.
     let files: &[(&str, &str, &str)] = &[
         // Starter content that always ships with the repository.
         ("library.json", "@starter.json", "library.json"),
@@ -54,7 +55,10 @@ fn main() {
     for (src, fallback, name) in files {
         println!("cargo:rerun-if-changed={src}");
         let dest = out.join(name);
-        if Path::new(src).is_file() {
+        // GRIDMAKER_PORTABLE=1 表示「一律使用仓库自带的基础数据」：
+        // 此时即便本机存在私有索引也不拷进 OUT_DIR，otherwise 会被 include_str!
+        // 编进二进制，基础模式的产物就悄悄带上了私有图集键与音频名。
+        if !portable && Path::new(src).is_file() {
             fs::copy(src, &dest).unwrap();
         } else {
             complete = false;

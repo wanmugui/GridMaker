@@ -316,7 +316,10 @@ impl Art {
         if k == "OpeningTerminal" {
             let now=p.ctx().input(|i|i.time);
             let (tex,used)=self.cache.entry(k.to_owned()).or_insert_with(||{
-                let tile=image::load_from_memory(include_bytes!(concat!(env!("OUT_DIR"), "/opening-terminal.png"))).unwrap().to_rgba8();
+                // 基础模式下这份图是空占位：不能 unwrap，回退成 1×1 像素。
+                let tile=image::load_from_memory(include_bytes!(concat!(env!("OUT_DIR"), "/opening-terminal.png")))
+                    .map(|img| img.to_rgba8())
+                    .unwrap_or_else(|_| image::RgbaImage::from_pixel(1, 1, image::Rgba([20, 30, 40, 255])));
                 let img=ColorImage::from_rgba_unmultiplied([tile.width() as usize,tile.height() as usize],tile.as_raw());
                 (p.ctx().load_texture(k,img,TextureOptions::LINEAR),now)
             });

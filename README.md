@@ -1,6 +1,6 @@
 # GridMaker
 
-Rust 和 egui 编写的走格子地图编辑器，配套命令行场景编译、校验与回放工具。Windows 桌面环境已验证。
+Rust 和 egui 编写的走格子地图编辑器，配套命令行场景编译、校验与回放工具。Windows 桌面环境已验证；Linux 上构建桌面版还需 ALSA 开发包（如 `libasound2-dev`）。
 
 ## 发布独立游戏
 
@@ -43,12 +43,13 @@ cargo run --release --bin gridscene -- play example.json R,2,R,R,SAVE,1,LOAD,1,R
 同一份引擎也能打成**单个离线 HTML**：引擎仍是这个 wasm（egui 试玩内核），关卡、图片、音频、字体全部内联，双击即可试玩，零外部请求。
 
 ```bash
+# 前置：cargo install wasm-bindgen-cli（版本与 Cargo.lock 中的 wasm-bindgen 一致）
 bash web/build_engine.sh            # 从本仓库源码构建 web/maker.js 与 web/maker_bg.wasm
 python3 web/pack_web.py MakerDesktop/example.json out/example.html
 ```
 
 - 图片按需裁到实际帧区、缩放并压成 WebP；音频压成 ogg（缺 `ffmpeg` 时原样内联）。
 - 素材从 `--assets` 指定的根目录读取（其中应有 `HollowTV/`、`Audio/` 与 `library.json`）；缺图时打包照常完成，只列出缺失的键。
-- 存档走浏览器 IndexedDB 多槽位；F5 重开、F6 存、F7 读、F8 回溯，与桌面版一致。
-- **容量压缩**：中文字体会按引擎源码 + 关卡数据里实际出现的字符做子集（19 MB → 0.4 MB 左右，需 `fontTools`）；
-  `--max-mb 25` 会按 (缩放, 质量) 档位自动降档重打，直到单文件落进预算。
+- 存档走浏览器 IndexedDB 共 24 个槽位（F6/F7 打开记录列表）；F5 重开、F8 回溯与桌面版一致。
+- **容量压缩**：中文字体会按引擎源码 + 关卡数据 + 内嵌素材索引（library/starter 的界面文案）里实际出现的字符做子集（19 MB → 0.5 MB 左右，需 `fontTools`）；
+  `--max-mb 25` 会以 `--scale/--quality` 为首档，之后按 (缩放, 质量) 档位自动降档重打，直到单文件落进预算。

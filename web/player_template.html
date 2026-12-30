@@ -70,7 +70,7 @@ function resumeGameLoop(){
 for(const event of ['touchend','pointerup','click','keydown'])
   window.addEventListener(event,resumeGameLoop,true);
 
-// ---- 多槽位存档：槽位 1..4，记录含摘要与时间，正文与摘要分开存 ----
+// ---- 多槽位存档：共 24 个槽位（界面分 4 页、每页 6 个），记录含摘要与时间，正文与摘要分开存 ----
 const SLOT_KEYS = Array.from({length:24},(_,i)=>String(i+1));
 let db=null, pending=false, records={};
 const cache={}; for(const k of SLOT_KEYS) cache[k]='';

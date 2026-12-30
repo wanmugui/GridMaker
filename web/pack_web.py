@@ -180,7 +180,12 @@ def crop_box(rec):
 
 def image_bytes(src, box, scale, quality, cache_dir):
     raw = src.read_bytes()
-    tag = hashlib.sha256(('%d:%d:%s' % (int(scale * 100), quality, box or '')).encode()).hexdigest()[:16]
+    # 缓存键必须含源文件身份：只按 stem 会把同名不同目录的图混成一张，
+    # 源图改了也读不到新字节。
+    st = src.stat()
+    ident = hashlib.sha256(str(src.resolve()).encode()).hexdigest()[:10]
+    tag = hashlib.sha256(('%s:%d:%d:%d:%d:%s' % (ident, st.st_mtime_ns, st.st_size,
+                                                 int(scale * 100), quality, box or '')).encode()).hexdigest()[:16]
     cached = cache_dir / f'{src.stem}-{tag}.webp'
     if cached.exists():
         return cached.read_bytes()
@@ -232,8 +237,10 @@ def subset_font(path, chars, cache_dir, tag):
         return path.read_bytes()
 
 
-def used_characters(doc, records):
-    """打包时纳入的字符：ASCII、引擎源码字面量、关卡数据（顺序不敏感）。"""
+def used_characters(doc, records, lib=None, extra_docs=()):
+    """打包时纳入的字符：ASCII、引擎源码字面量、关卡数据，
+    以及运行时由引擎从素材索引里读出来显示的界面文案
+    （library/starter 的格子标签、提示语、默认页文案等）。"""
     chars = {chr(i) for i in range(32, 127)}
     for f in (APP / 'src').glob('*.rs'):
         try:
@@ -242,7 +249,10 @@ def used_characters(doc, records):
             pass
     chars |= set(json.dumps(doc, ensure_ascii=False))
     for row in records.values():
-        chars |= {c for c in str(row[0])}
+        chars |= set(str(row[0]))
+    for data in (lib or {}, *extra_docs):
+        for s in strings(data):
+            chars |= set(s)
     return {c for c in chars if ord(c) >= 32}
 
 
@@ -251,7 +261,9 @@ def sound_data(name, audio_root, cache_dir):
     if src.parent != audio_root.resolve() or not src.is_file():
         raise SystemExit(f'缺失音频: {name}')
     raw = src.read_bytes()
-    target = cache_dir / (src.stem + '-ogg.bin')
+    st = src.stat()
+    ident = hashlib.sha256(('%s:%d:%d' % (src, st.st_mtime_ns, st.st_size)).encode()).hexdigest()[:10]
+    target = cache_dir / (src.stem + '-' + ident + '-ogg.bin')
     if not target.exists():
         ffmpeg = shutil.which('ffmpeg')
         data = None
@@ -267,25 +279,37 @@ def sound_data(name, audio_root, cache_dir):
     return '.ogg', target.read_bytes()
 
 
+def inside(root, rel):
+    """把相对路径接到素材根下；含 `..`、绝对路径或盘符的输入直接拒绝
+    （与 pack.py 的 check_path 同基线）。不对 root 做 resolve：素材目录本身
+    可能是指向外盘的软链，那是正常用法。"""
+    parts = str(rel).replace('\\', '/').split('/')
+    if not rel or str(rel).startswith('/') or ':' in str(rel):
+        return None
+    if any(part in ('', '.', '..') or part.endswith((' ', '.')) for part in parts):
+        return None
+    return root / str(rel)
+
+
 def resolve_asset(ref, records, bg, asset_root):
     """图集键 -> 素材文件；先查 sheets 记录，再查 bg 别名，最后按文件名兜。"""
     rec = records.get(ref)
     if rec:
-        p = asset_root / rec[1]
-        if p.is_file():
+        p = inside(asset_root, rec[1])
+        if p and p.is_file():
             return p, crop_box(rec)
     if ref in bg:
-        p = asset_root / bg[ref]
-        if p.is_file():
+        p = inside(asset_root, bg[ref])
+        if p and p.is_file():
             return p, None
     if ref.lower().endswith(IMAGES):
-        p = asset_root / ref
-        if p.is_file():
+        p = inside(asset_root, ref)
+        if p and p.is_file():
             return p, None
     for sub in ('HollowTV', 'HollowTV/Interface', 'HollowTV/Supplement/PNG'):
         for suffix in ('.png', '.webp', '.jpg'):
-            p = asset_root / sub / (ref + suffix)
-            if p.is_file():
+            p = inside(asset_root, sub + '/' + ref + suffix)
+            if p and p.is_file():
                 return p, None
     return None, None
 
@@ -341,7 +365,16 @@ def pack(level_path, out_path, asset_root, scale=0.7, quality=78, font_cn=None, 
     entry_js = ENGINE_JS.read_text(encoding='utf8')
     wasm_b64 = base64.b64encode(WASM.read_bytes()).decode()
     files = {}
-    chars = used_characters(doc, records)
+    # 运行时界面文案来自被 include_str! 进 wasm 的这些 JSON，一并纳入字符集。
+    extra = []
+    for name in ('catalog.json', 'board.json', 'sound-links.json'):
+        f = APP / name
+        if f.is_file():
+            try:
+                extra.append(json.loads(f.read_text(encoding='utf8')))
+            except (OSError, ValueError):
+                pass
+    chars = used_characters(doc, records, lib, extra)
     for key, local, tag in ((FONT_CN_KEY, font_cn or FONT_CN_KEY, 'cn'), (FONT_LATIN_KEY, font_latin or FONT_LATIN_KEY, 'latin')):
         f = Path(local)
         if f.is_file():
@@ -406,25 +439,38 @@ def pack(level_path, out_path, asset_root, scale=0.7, quality=78, font_cn=None, 
 TINY_STEPS = ((0.7, 78), (0.5, 70), (0.36, 62), (0.26, 54), (0.18, 48))
 
 
-def pack_within(level, output, asset_root, limit, font_cn=None, font_latin=None):
+def budget_steps(start):
+    """预算档位：以用户给的 (scale, quality) 为第一档，其后只往更小更省的方向降。"""
+    first = (start[0], start[1])
+    rest = tuple(step for step in TINY_STEPS if step[0] < first[0] or (step[0] == first[0] and step[1] < first[1]))
+    return (first,) + rest
+
+
+def pack_within(level, output, asset_root, limit, font_cn=None, font_latin=None, start=(0.7, 78)):
     """依次降档直到产物不超过 limit 字节；返回实际档位与体积。"""
-    last = None
-    for i, (scale, quality) in enumerate(TINY_STEPS):
-        out = Path(output)
-        tmp = out.with_name(f'{out.stem}.step{i}{out.suffix}')
-        pack(level, tmp, asset_root, scale, quality, font_cn, font_latin, quiet=True)
-        size = tmp.stat().st_size
-        print(f'  档位 {i + 1}/{len(TINY_STEPS)}：缩放 {scale} 质量 {quality} → {size / 1e6:.1f} MB')
-        if size <= limit:
-            if out.exists():
-                out.unlink()
-            tmp.replace(out)
-            print(f'打包完成：{out}（{size / 1e6:.1f} MB，预算 {limit / 1e6:.0f} MB）')
-            return scale, quality, size
-        last = tmp
-        if i < len(TINY_STEPS) - 1:
-            tmp.unlink()
-    raise SystemExit(f'压缩到 {last} 仍有 {last.stat().st_size / 1e6:.1f} MB，超过 {limit / 1e6:.0f} MB；'
+    out = Path(output)
+    steps = budget_steps(start)
+    last_size = None
+    try:
+        for i, (scale, quality) in enumerate(steps):
+            tmp = out.with_name(f'{out.stem}.step{i}{out.suffix}')
+            pack(level, tmp, asset_root, scale, quality, font_cn, font_latin, quiet=True)
+            size = tmp.stat().st_size
+            print(f'  档位 {i + 1}/{len(steps)}：缩放 {scale} 质量 {quality} → {size / 1e6:.1f} MB')
+            if size <= limit:
+                if out.exists():
+                    out.unlink()
+                tmp.replace(out)
+                print(f'打包完成：{out}（{size / 1e6:.1f} MB，预算 {limit / 1e6:.0f} MB）')
+                return scale, quality, size
+            last_size = size
+    finally:
+        # 成功时 tmp 已被 replace 走；失败或异常时不能把 *.step*.html 留在目录里。
+        for i in range(len(steps)):
+            leftover = out.with_name(f'{out.stem}.step{i}{out.suffix}')
+            if leftover.exists():
+                leftover.unlink()
+    raise SystemExit(f'压缩到第 {len(steps)} 档仍有 {last_size / 1e6:.1f} MB，超过 {limit / 1e6:.0f} MB；'
                      f'请精简关卡素材或放宽 --max-mb')
 
 
@@ -437,10 +483,11 @@ def main():
     ap.add_argument('--quality', type=int, default=78, help='webp 质量，默认 78')
     ap.add_argument('--font-cn', help='中文字体文件（默认用系统的 Noto Sans CJK）')
     ap.add_argument('--font-latin', help='西文数字字体文件（默认用系统的 Liberation Sans）')
-    ap.add_argument('--max-mb', type=float, help='体积上限（MB）；超出时自动降档重打（配合 --scale/--quality 取较小值）')
+    ap.add_argument('--max-mb', type=float, help='体积上限（MB）；超出时以 --scale/--quality 为首档自动降档重打')
     a = ap.parse_args()
     if a.max_mb:
-        pack_within(a.level, a.output, Path(a.assets), int(a.max_mb * 1e6), a.font_cn, a.font_latin)
+        pack_within(a.level, a.output, Path(a.assets), int(a.max_mb * 1e6), a.font_cn, a.font_latin,
+                    (a.scale, a.quality))
     else:
         pack(a.level, a.output, Path(a.assets), a.scale, a.quality, a.font_cn, a.font_latin)
 
