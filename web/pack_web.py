@@ -198,6 +198,54 @@ def image_bytes(src, box, scale, quality, cache_dir):
     return data
 
 
+def subset_font(path, chars, cache_dir, tag):
+    """把字体裁到实际用到的字符：19 MB 的 Noto CJK 能降到 0.4 MB 左右。
+    没有 fontTools 时退回原文件（只打一行提示，不中断打包）。"""
+    text = ''.join(sorted(chars))
+    key = f'{path.stat().st_mtime_ns}:{len(text)}:' + hashlib.sha256(text.encode('utf8')).hexdigest()[:16]
+    target = cache_dir / (tag + '-' + hashlib.sha256(key.encode()).hexdigest()[:16] + path.suffix)
+    if target.exists():
+        return target.read_bytes()
+    try:
+        from fontTools import subset
+        from fontTools.ttLib import TTFont
+    except ImportError:
+        print('  提示：未安装 fontTools，字体将原样内联（更占体积）')
+        return path.read_bytes()
+    opts = subset.Options()
+    opts.layout_features = ['*']
+    opts.name_IDs = ['*']
+    opts.notdef_outline = True
+    opts.drop_tables += ['DSIG']
+    try:
+        if path.suffix.lower() in ('.ttc', '.otc'):
+            font = TTFont(str(path), fontNumber=0)
+        else:
+            font = TTFont(str(path))
+        sub = subset.Subsetter(opts)
+        sub.populate(text=text)
+        sub.subset(font)
+        font.save(str(target))
+        return target.read_bytes()
+    except Exception as e:
+        print(f'  提示：字体子集化失败（{e}），原样内联')
+        return path.read_bytes()
+
+
+def used_characters(doc, records):
+    """打包时纳入的字符：ASCII、引擎源码字面量、关卡数据（顺序不敏感）。"""
+    chars = {chr(i) for i in range(32, 127)}
+    for f in (APP / 'src').glob('*.rs'):
+        try:
+            chars |= set(f.read_text(encoding='utf8', errors='ignore'))
+        except OSError:
+            pass
+    chars |= set(json.dumps(doc, ensure_ascii=False))
+    for row in records.values():
+        chars |= {c for c in str(row[0])}
+    return {c for c in chars if ord(c) >= 32}
+
+
 def sound_data(name, audio_root, cache_dir):
     src = (audio_root / name).resolve()
     if src.parent != audio_root.resolve() or not src.is_file():
@@ -242,7 +290,8 @@ def resolve_asset(ref, records, bg, asset_root):
     return None, None
 
 
-def pack(level_path, out_path, asset_root, scale=0.7, quality=78, font_cn=None, font_latin=None):
+def pack(level_path, out_path, asset_root, scale=0.7, quality=78, font_cn=None, font_latin=None,
+         max_bytes=None, scale_only=None, quiet=False):
     if not WASM.exists() or not ENGINE_JS.exists():
         raise SystemExit(f'缺少引擎：{WASM}（先运行 bash web/build_engine.sh）')
     if not 0 < scale <= 1 or not 1 <= quality <= 100:
@@ -292,10 +341,11 @@ def pack(level_path, out_path, asset_root, scale=0.7, quality=78, font_cn=None, 
     entry_js = ENGINE_JS.read_text(encoding='utf8')
     wasm_b64 = base64.b64encode(WASM.read_bytes()).decode()
     files = {}
-    for key, local in ((FONT_CN_KEY, font_cn or FONT_CN_KEY), (FONT_LATIN_KEY, font_latin or FONT_LATIN_KEY)):
+    chars = used_characters(doc, records)
+    for key, local, tag in ((FONT_CN_KEY, font_cn or FONT_CN_KEY, 'cn'), (FONT_LATIN_KEY, font_latin or FONT_LATIN_KEY, 'latin')):
         f = Path(local)
         if f.is_file():
-            files[key] = base64.b64encode(f.read_bytes()).decode()
+            files[key] = base64.b64encode(subset_font(f, chars, cache_dir, tag)).decode()
 
     # 关卡：模板启动时 supply(name, data, true) 让引擎自动打开它。
     # 引擎按扩展名分流：.gridmaker 走工程格式（document 已是校验过的文档），
@@ -338,6 +388,10 @@ def pack(level_path, out_path, asset_root, scale=0.7, quality=78, font_cn=None, 
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(html, encoding='utf8')
 
+    if quiet:
+        if missing:
+            print(f'  缺素材 {len(missing)} 个：{", ".join(missing[:6])}' + (' …' if len(missing) > 6 else ''))
+        return out
     print(f'打包完成：{out}')
     print(f'  关卡：{title}  {doc.get("w")}×{doc.get("h")}  {1 + len(doc.get("others") or [])} 张地图')
     print(f'  内联图片 {len(assets)} 张、音频 {len(audios)} 条、引擎 {len(wasm_b64) / 1e6 * 0.75:.1f} MB')
@@ -346,6 +400,32 @@ def pack(level_path, out_path, asset_root, scale=0.7, quality=78, font_cn=None, 
         print(f'  缺少素材 {len(missing)} 个（打包继续，运行时对应位置留空）：{", ".join(missing[:12])}'
               + (' …' if len(missing) > 12 else ''))
     return out
+
+
+# 预算模式依次尝试的 (缩放, 质量) 档位；先保清晰度，再保体积。
+TINY_STEPS = ((0.7, 78), (0.5, 70), (0.36, 62), (0.26, 54), (0.18, 48))
+
+
+def pack_within(level, output, asset_root, limit, font_cn=None, font_latin=None):
+    """依次降档直到产物不超过 limit 字节；返回实际档位与体积。"""
+    last = None
+    for i, (scale, quality) in enumerate(TINY_STEPS):
+        out = Path(output)
+        tmp = out.with_name(f'{out.stem}.step{i}{out.suffix}')
+        pack(level, tmp, asset_root, scale, quality, font_cn, font_latin, quiet=True)
+        size = tmp.stat().st_size
+        print(f'  档位 {i + 1}/{len(TINY_STEPS)}：缩放 {scale} 质量 {quality} → {size / 1e6:.1f} MB')
+        if size <= limit:
+            if out.exists():
+                out.unlink()
+            tmp.replace(out)
+            print(f'打包完成：{out}（{size / 1e6:.1f} MB，预算 {limit / 1e6:.0f} MB）')
+            return scale, quality, size
+        last = tmp
+        if i < len(TINY_STEPS) - 1:
+            tmp.unlink()
+    raise SystemExit(f'压缩到 {last} 仍有 {last.stat().st_size / 1e6:.1f} MB，超过 {limit / 1e6:.0f} MB；'
+                     f'请精简关卡素材或放宽 --max-mb')
 
 
 def main():
@@ -357,8 +437,12 @@ def main():
     ap.add_argument('--quality', type=int, default=78, help='webp 质量，默认 78')
     ap.add_argument('--font-cn', help='中文字体文件（默认用系统的 Noto Sans CJK）')
     ap.add_argument('--font-latin', help='西文数字字体文件（默认用系统的 Liberation Sans）')
+    ap.add_argument('--max-mb', type=float, help='体积上限（MB）；超出时自动降档重打（配合 --scale/--quality 取较小值）')
     a = ap.parse_args()
-    pack(a.level, a.output, Path(a.assets), a.scale, a.quality, a.font_cn, a.font_latin)
+    if a.max_mb:
+        pack_within(a.level, a.output, Path(a.assets), int(a.max_mb * 1e6), a.font_cn, a.font_latin)
+    else:
+        pack(a.level, a.output, Path(a.assets), a.scale, a.quality, a.font_cn, a.font_latin)
 
 
 if __name__ == '__main__':

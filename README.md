@@ -50,3 +50,5 @@ python3 web/pack_web.py MakerDesktop/example.json out/example.html
 - 图片按需裁到实际帧区、缩放并压成 WebP；音频压成 ogg（缺 `ffmpeg` 时原样内联）。
 - 素材从 `--assets` 指定的根目录读取（其中应有 `HollowTV/`、`Audio/` 与 `library.json`）；缺图时打包照常完成，只列出缺失的键。
 - 存档走浏览器 IndexedDB 多槽位；F5 重开、F6 存、F7 读、F8 回溯，与桌面版一致。
+- **容量压缩**：中文字体会按引擎源码 + 关卡数据里实际出现的字符做子集（19 MB → 0.4 MB 左右，需 `fontTools`）；
+  `--max-mb 25` 会按 (缩放, 质量) 档位自动降档重打，直到单文件落进预算。
